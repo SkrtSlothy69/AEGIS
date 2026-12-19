@@ -24,6 +24,7 @@ import time
 import shutil
 import socket
 import secrets
+import threading
 import subprocess
 from datetime import datetime
 
@@ -46,6 +47,24 @@ WORKDIR_DEFAULT = os.path.join(SUITE_DIR, "data", "aegis")
 OUI_FILE = "/usr/share/hwdata/oui.txt"
 LANCUT_PATH = os.path.join(SUITE_DIR, "bin", "Aircrack panel.py")
 CHANNELS_24 = tuple(range(1, 12))
+
+# Diagnostics: set AEGIS_DEBUG=1 (log under the workdir) or AEGIS_DEBUG=/path/to.log
+# to record WHY a defensive `except` swallowed something. Off by default, never
+# touches the UI, never fakes or hides a real result — purely a maintenance aid.
+AEGIS_DEBUG = os.environ.get("AEGIS_DEBUG", "")
+
+
+def _dbg(msg):
+    """Append one diagnostic line when AEGIS_DEBUG is set; silent otherwise."""
+    if not AEGIS_DEBUG:
+        return
+    try:
+        path = AEGIS_DEBUG if "/" in AEGIS_DEBUG else os.path.join(WORKDIR_DEFAULT, "aegis-debug.log")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a") as f:
+            f.write(f"{datetime.now().isoformat(timespec='seconds')} {msg}\n")
+    except Exception:
+        pass
 
 # ---------------------------------------------------------------------------
 # colour / theme
@@ -2695,90 +2714,41 @@ def do_deauth_watch(state):
     print(f"\n  {C('warn')}IMPORTANT: a deauth only hits ONE channel. For a short ESP8266")
     print(f"  burst, enter the exact 2.4 GHz channel shown by the deauther (1–11).{RESET}")
     ch = ask("  target AP channel — blank = hop 1-11 (can miss short bursts): ").strip()
-    pin = ch if ch.isdigit() and int(ch) in CHANNELS_24 else ""
-    if ch and not pin:
+    pin = int(ch) if ch.isdigit() and int(ch) in CHANNELS_24 else None
+    if ch and pin is None:
         print(f"  {C('bad')}channel must be 1–11.{RESET}")
         ask("enter…")
         return
     print(f"\n  monitor on {iface}" + (f", pinned to channel {pin}" if pin else ", hopping 1-11") +
-          f", listening {secs}s…")
+          f", live for {secs}s  ({C('dim')}+ extends · q stops early{RESET})…")
     print(f"  {C('dim')}(this is exactly what LANCUT's deauth attack transmits){RESET}")
     ok, mon = _start_monitor(iface)
     if not ok:
         print(f"  {C('bad')}monitor mode failed.{RESET}"); ask("enter…"); return
-    import threading
-    hop_stop = threading.Event()
-    if pin:
-        rc, _, tune_err = run(["iw", "dev", mon, "set", "channel", pin], timeout=5)
-        actual = _iface_channel(mon)
-        if rc != 0 or (actual is not None and actual != int(pin)):
-            _stop_monitor(iface)
-            detail = tune_err.strip() or f"adapter reported channel {actual or '?'}"
-            print(f"  {C('bad')}could not tune {mon} to channel {pin}: {detail}{RESET}")
-            ask("enter…")
-            return
-        verified = f"confirmed channel {actual}" if actual is not None else "tune command accepted"
-        print(f"  {C('ok')}✓ {mon}: {verified}.{RESET}")
-    else:
-        def _hopper():
-            i = 0
-            while not hop_stop.is_set():
-                channel = CHANNELS_24[i % len(CHANNELS_24)]
-                run(["iw", "dev", mon, "set", "channel", str(channel)], timeout=3)
-                i += 1
-                hop_stop.wait(0.5)
-        threading.Thread(target=_hopper, daemon=True).start()
-    def _subhex(s):
-        s = s.lower().replace("0x", "").lstrip("0") or "0"
-        return s
-    # attacker attribution: per source MAC -> {count, type set, targets set, bssids}
-    attackers = {}
-    total = 0
-    beacons = 0  # radio-sanity: any AP beacons heard proves the capture works
-    capture_error = ""
-    try:
-        # subtype 0x0c = deauth, 0x0a = disassoc, 0x08 = beacon (sanity)
-        rc, o, e = run(["tshark", "-i", mon, "-a", f"duration:{secs}",
-                        "-Y", "wlan.fc.type_subtype==0x0c || wlan.fc.type_subtype==0x0a "
-                              "|| wlan.fc.type_subtype==0x08",
-                        "-T", "fields", "-e", "wlan.sa", "-e", "wlan.da",
-                        "-e", "wlan.bssid", "-e", "wlan.fc.type_subtype"],
-                       timeout=secs + 15)
-        if rc != 0:
-            capture_error = e.strip() or f"tshark exited {rc}"
-        for line in o.splitlines():
-            parts = (line.split("\t") + ["", "", "", ""])[:4]
-            sa, da, bssid, sub = (p.strip() for p in parts)
-            h = _subhex(sub)
-            if h == "8":          # beacon
-                beacons += 1
-                continue
-            if not sa:
-                continue
-            total += 1
-            a = attackers.setdefault(sa, dict(n=0, types=set(), targets=set(), bssids=set()))
-            a["n"] += 1
-            a["types"].add("disassoc" if h == "a" else "deauth")
-            if da and da.lower() != "ff:ff:ff:ff:ff:ff":
-                a["targets"].add(da)
-            elif da:
-                a["targets"].add("broadcast (all clients)")
-            if bssid:
-                a["bssids"].add(bssid)
-    finally:
-        hop_stop.set()
-        _stop_monitor(iface)
+    scr = _DeauthWatchScreen(state, mon, iface, pin, secs)
+    scr.run()                                 # flicker-free live capture on the engine
+    _deauth_watch_summary(state, scr.data(), pin)
+    ask(f"\n{C('dim')}enter…{RESET}")
+
+
+def _deauth_watch_summary(state, D, pin):
+    """Honest post-run verdict from the live accumulator — radio-sanity first,
+    then worst-first attacker attribution, logged as real events."""
     print("\n" + _line())
-    if capture_error:
-        print(f"  {C('bad')}capture failed: {capture_error}{RESET}")
-        print(f"  {C('dim')}No detection verdict is possible until tshark can capture on {mon}.{RESET}")
-        ask(f"\n{C('dim')}enter…{RESET}")
+    if not D:
+        print(f"  {C('warn')}watch ended before any capture window ran.{RESET}"); return
+    secs = max(1, int(D.get("elapsed", 0)))
+    if D.get("err"):
+        print(f"  {C('bad')}capture failed: {D['err']}{RESET}")
+        print(f"  {C('dim')}No detection verdict is possible until tshark can capture.{RESET}")
         return
+    beacons = D.get("beacons", 0)
     # radio-sanity verdict first — distinguishes "deaf" from "nothing on air"
     if beacons > 0:
         print(f"  {C('ok')}✓ radio check: heard {beacons} beacon frames — AEGIS's capture is WORKING.{RESET}")
     else:
         print(f"  {C('warn')}✗ radio check: heard 0 beacons — AEGIS isn't capturing anything.{RESET}")
+    total, attackers = D.get("total", 0), D.get("attackers", [])
     if total == 0:
         print(f"\n  {C('ok')}0 deauth/disassoc frames captured.{RESET}")
         if beacons > 0:
@@ -2795,30 +2765,21 @@ def do_deauth_watch(state):
             print(f"  {C('dim')}• use a DIFFERENT card than the attacker (attack wlan0 → watch wlan2){RESET}")
             print(f"  {C('dim')}• pin the exact channel instead of hopping{RESET}")
             print(f"  {C('dim')}• make sure the card actually entered monitor mode{RESET}")
-        ask(f"\n{C('dim')}enter…{RESET}"); return
-    worst = sorted(attackers.items(), key=lambda x: -x[1]["n"])
-    flood = total > 50 or worst[0][1]["n"] > 20
-    if flood:
-        top = worst[0][0]
-        notify(state, "⚠ AEGIS: deauth attack!",
-               f"{total} frames — top source {top}", urgent=True)
+        return
+    flood = D.get("flood", False)
     head = f"{C('bad')}⚠ UNDER ATTACK" if flood else f"{C('warn')}deauth/disassoc activity"
     print(f"  {head}{RESET}  —  {total} frames in {secs}s\n")
     print(f"  {C('hi')}{total} deauth/disassoc frames · {len(attackers)} source(s)  "
           f"{C('dim')}count ▪ from ━▶ to{RESET}")
-    for sa, a in worst[:6]:
-        vend = "SPOOFED" if is_randomized_mac(sa) else (oui_vendor(sa) or "?")
-        tgt = ", ".join(list(a["targets"])[:2]) or "everyone (broadcast)"
-        onap = next(iter(a["bssids"]), "") if a["bssids"] else ""
-        print(_deauth_flow(sa, a["n"], vend, tgt, onap, rate=round(a["n"]/secs, 1)))
-        _log_attack(state, "deauth", src=sa, src_vendor=vend, target=tgt,
-                    bssid=onap, detail=f"{a['n']} frames in {secs}s")
+    for a in attackers[:6]:
+        _log_attack(state, "deauth", src=a["src"], src_vendor=a["vendor"], target=a["tgt"],
+                    bssid=a["bssid"], detail=f"{a['n']} frames in {secs}s")
+        print(_deauth_flow(a["src"], a["n"], a["vendor"], a["tgt"], a["bssid"], rate=a["rate"]))
     if flood:
         print(f"\n  {C('bad')}This is the signature of LANCUT's deauth attack — someone is forcing")
         print(f"  clients off (to grab a handshake, or just to disrupt you).{RESET}")
         print(f"  {C('ok')}defense: WPA3/PMF makes deauth impossible; else change channel / relocate")
         print(f"  the AP. The attacker MAC above may be spoofed, but the vendor + pattern are real.{RESET}")
-    ask(f"\n{C('dim')}enter…{RESET}")
 
 
 def _parse_wash_output(output):
@@ -2936,139 +2897,25 @@ def do_threat_monitor(state):
     ok, mon = _start_monitor(iface)
     if not ok:
         print(f"  {C('bad')}monitor mode failed.{RESET}"); ask("enter…"); return
-    import select
-    import threading
-    hop = threading.Event()
-    proc = None
-    capture_error = ""
-    totals = {}       # (source, destination, BSSID) -> captured frame count
-    source_totals = {}
-    notified = set()
-    beacons = 0
-    started = time.monotonic()
-    try:
-        if pin:
-            rc, _, tune_error = run(["iw", "dev", mon, "set", "channel", str(pin)], timeout=5)
-            actual = _iface_channel(mon)
-            if rc != 0 or (actual is not None and actual != pin):
-                detail = tune_error.strip() or f"adapter reported channel {actual or '?'}"
-                capture_error = f"could not tune {mon} to channel {pin}: {detail}"
-            else:
-                verified = f"confirmed channel {actual}" if actual is not None else "tune command accepted"
-                print(f"  {C('ok')}✓ {mon}: {verified}.{RESET}")
-        else:
-            def _hopper():
-                i = 0
-                while not hop.is_set():
-                    run(["iw", "dev", mon, "set", "channel",
-                         str(CHANNELS_24[i % len(CHANNELS_24)])], timeout=3)
-                    i += 1
-                    hop.wait(0.5)
-            threading.Thread(target=_hopper, daemon=True).start()
-
-        if capture_error:
-            print(f"  {C('bad')}{capture_error}{RESET}")
-            ask("enter…")
-            return
-
-        proc = subprocess.Popen(
-            ["tshark", "-n", "-l", "-i", mon,
-             "-Y", "wlan.fc.type_subtype==0x0c || wlan.fc.type_subtype==0x0a || "
-                   "wlan.fc.type_subtype==0x08",
-             "-T", "fields", "-e", "wlan.sa", "-e", "wlan.da", "-e", "wlan.bssid",
-             "-e", "wlan.fc.type_subtype"],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
-        pending = {}
-        output_buffer = b""
-        next_report = time.monotonic() + 1
-        while True:
-            readable, _, _ = select.select([proc.stdout], [], [], 1)
-            if readable:
-                chunk = os.read(proc.stdout.fileno(), 65536)
-                output_buffer += chunk
-                lines = output_buffer.split(b"\n")
-                output_buffer = lines.pop()
-                for raw_line in lines:
-                    row = _parse_deauth_row(raw_line.decode("utf-8", "replace"))
-                    if not row:
-                        continue
-                    source, destination, bssid, kind = row
-                    if kind == "beacon":
-                        beacons += 1
-                        continue
-                    key = (source, destination, bssid)
-                    item = pending.setdefault(key, {"n": 0, "kinds": set()})
-                    item["n"] += 1
-                    item["kinds"].add(kind)
-                    totals[key] = totals.get(key, 0) + 1
-                    source_totals[source] = source_totals.get(source, 0) + 1
-            if proc.poll() is not None:
-                raw_error = proc.stderr.read() if proc.stderr else b""
-                capture_error = raw_error.decode("utf-8", "replace").strip() or \
-                                f"tshark exited {proc.returncode}"
-                break
-            now = time.monotonic()
-            if now < next_report:
-                continue
-            ts = datetime.now().strftime("%H:%M:%S")
-            if pending:
-                for (source, destination, bssid), item in sorted(
-                        pending.items(), key=lambda entry: -entry[1]["n"]):
-                    n = item["n"]
-                    locally_admin = is_randomized_mac(source)
-                    vendor = "LOCALLY ADMIN / MAY BE SPOOFED" if locally_admin else (oui_vendor(source) or "?")
-                    if destination.startswith("broadcast"):
-                        victim = destination
-                    else:
-                        victim_vendor = oui_vendor(destination)
-                        victim = destination + (f" [{victim_vendor}]" if victim_vendor else "")
-                    ap_context = ""
-                    if bssid:
-                        ap_vendor = oui_vendor(bssid)
-                        ap_context = f"AP/BSSID {bssid}" + (f" [{ap_vendor}]" if ap_vendor else "")
-                        if source.lower() == bssid.lower():
-                            ap_context += " · source claims this AP identity"
-                    kinds = "/".join(sorted(item["kinds"]))
-                    first = source not in notified
-                    if first:
-                        notified.add(source)
-                        notify(state, "⚠ AEGIS: deauth activity detected",
-                               f"{source} → {destination} on {bssid or 'unknown AP'}", urgent=True)
-                    label = "⚠ NEW SOURCE" if first else "live"
-                    print(f"  {C('dim')}{ts}{RESET} {C('bad')}{label}: {n}× {kinds}{RESET}")
-                    print(_deauth_flow(source, n, vendor, victim, ap_context,
-                                       rate=round(n / max(1, now - (next_report - 1)), 1)))
-                pending.clear()
-            elif int(now - started) and int(now - started) % 10 == 0:
-                print(f"  {C('dim')}{ts}  listening — 0 deauth/disassoc · "
-                      f"{beacons} beacon sanity frames{RESET}")
-            next_report = now + 1
-    except KeyboardInterrupt:
-        pass
-    finally:
-        hop.set()
-        if proc and proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-        _stop_monitor(iface)
+    scr = _ThreatMonitorScreen(state, mon, iface, pin)
+    scr.run()                                 # flicker-free live capture on the engine
+    # honest post-run summary from the real accumulator
+    D = scr.data()
     print("\n" + _line())
-    if capture_error:
-        print(f"  {C('bad')}capture failed: {capture_error}{RESET}")
+    if D["err"]:
+        print(f"  {C('bad')}capture failed: {D['err']}{RESET}")
         print(f"  {C('dim')}No detection verdict is possible until the capture succeeds.{RESET}")
-    elif totals:
-        print(f"  {C('bad')}summary: {sum(totals.values())} captured frames · "
-              f"{len(source_totals)} claimed source(s) · {len(totals)} source→target flow(s).{RESET}")
-        for (source, destination, bssid), n in sorted(totals.items(), key=lambda item: -item[1]):
-            ap = f" on AP/BSSID {bssid}" if bssid else ""
-            print(f"    {n}×  {source} → {destination}{ap}")
+    elif D["total"]:
+        print(f"  {C('bad')}summary: {D['total']} captured frames · "
+              f"{D['sources']} claimed source(s) · {D['nflows']} source→target flow(s).{RESET}")
+        for f in D["flows"]:
+            ap = f" on AP/BSSID {f['bssid']}" if f["bssid"] else ""
+            print(f"    {f['n']}×  {f['src']} → {f['dst']}{ap}")
     else:
         qualification = f"on pinned channel {pin}" if pin else "during best-effort channel hopping"
-        if beacons:
+        if D["beacons"]:
             print(f"  {C('ok')}No deauth/disassoc frames captured {qualification}.{RESET}")
-            print(f"  {C('dim')}Radio sanity: {beacons} AP beacons received, so capture was active.{RESET}")
+            print(f"  {C('dim')}Radio sanity: {D['beacons']} AP beacons received, so capture was active.{RESET}")
         else:
             print(f"  {C('warn')}No deauth frames and no AP beacons were captured.{RESET}")
             print(f"  {C('dim')}That is not an all-clear; check monitor mode, range, and channel.{RESET}")
@@ -3090,34 +2937,40 @@ def do_arp_watch(state):
     if not _TTY:
         print("non-interactive: not run."); return
     dev = caps.get("route_dev") or ""
-    secs = 20
-    print(f"\n  watching ARP on {dev} for {secs}s — looking for one IP claimed by")
-    print("  multiple MACs (the signature of ARP spoofing / a MITM).\n")
-    ip2mac = {}
-    rc, o, e = run(["tshark", "-i", dev, "-a", f"duration:{secs}", "-Y", "arp.opcode==2",
-                    "-T", "fields", "-e", "arp.src.proto_ipv4", "-e", "arp.src.hw_mac"],
-                   timeout=secs + 15)
-    for line in o.splitlines():
-        parts = (line.split("\t") + ["", ""])[:2]
-        ip, mac = parts[0].strip(), parts[1].strip()
-        if ip and mac:
-            ip2mac.setdefault(ip, set()).add(mac)
-    print(_line())
-    conflicts = {ip: macs for ip, macs in ip2mac.items() if len(macs) > 1}
     gw = caps.get("gw", "")
+    secs = 20
+    print(f"\n  watching ARP on {dev} live for {secs}s  (+ extends · q stops early) — looking")
+    print("  for one IP claimed by multiple MACs (the signature of ARP spoofing / a MITM).\n")
+    scr = _ArpWatchScreen(state, dev, secs, gw)
+    scr.run()                                 # flicker-free live ARP capture on the engine
+    _arp_watch_summary(state, scr.data(), gw)
+    ask(f"\n{C('dim')}enter…{RESET}")
+
+
+def _arp_watch_summary(state, D, gw):
+    """Honest post-run verdict for the ARP-spoof / MITM detector."""
+    print(_line())
+    if not D:
+        print(f"  {C('warn')}watch ended before any capture window ran.{RESET}"); return
+    if D.get("err"):
+        print(f"  {C('bad')}capture failed: {D['err']}{RESET}")
+        print(f"  {C('dim')}No verdict is possible until tshark can capture.{RESET}")
+        return
+    conflicts = D.get("conflicts", [])
     if conflicts:
         print(f"  {C('bad')}⚠ ARP CONFLICT — possible spoofing / MITM:{RESET}")
-        for ip, macs in conflicts.items():
-            star = "  ← YOUR GATEWAY" if ip == gw else ""
-            print(f"    {C('hi')}{ip}{RESET}{C('bad')}{star}{RESET} claimed by {len(macs)} MACs:")
-            for m in macs:
-                print(f"        {m}  {C('dim')}{oui_vendor(m) or '?'}{RESET}")
+        for r in conflicts:
+            star = "  ← YOUR GATEWAY" if r["gw"] else ""
+            print(f"    {C('hi')}{r['ip']}{RESET}{C('bad')}{star}{RESET} claimed by {len(r['macs'])} MACs:")
+            for mc in r["macs"]:
+                print(f"        {mc}  {C('dim')}{oui_vendor(mc) or '?'}{RESET}")
+            _log_attack(state, "arp", target=r["ip"],
+                        detail=f"{len(r['macs'])} MACs claim {r['ip']}" + (" (gateway)" if r["gw"] else ""))
         print(f"\n  {C('bad')}If your gateway IP shows 2 MACs, someone may be intercepting your")
         print(f"  traffic. Defense: static ARP for the gateway, or use your VPN.{RESET}")
     else:
         print(f"  {C('ok')}No ARP conflicts — no sign of ARP spoofing in this window "
-              f"({len(ip2mac)} hosts seen).{RESET}")
-    ask(f"\n{C('dim')}enter…{RESET}")
+              f"({D.get('hosts', 0)} hosts seen).{RESET}")
 
 
 # ---------------------------------------------------------------------------
@@ -3210,6 +3063,17 @@ def do_history(state):
         print(f"  {C('dim')}{h['ts']}{RESET}  {gcol}{h['grade']:<2}{RESET}  "
               f"{C('dim')}score {h['score']:>3}  "
               f"{C('bad')}{h['highs']}H {C('warn')}{h['meds']}M {C('pu')}{h['lows']}L{RESET}")
+    # score-trend sparkline — lower score is safer, so taller bar = safer
+    scores = [h["score"] for h in hist[-40:] if isinstance(h.get("score"), (int, float))]
+    if len(scores) >= 2:
+        blocks = "▁▂▃▄▅▆▇█"
+        lo, hi = min(scores), max(scores)
+        rng = (hi - lo) or 1
+        spark = "".join(blocks[int((hi - v) / rng * (len(blocks) - 1))] for v in scores)
+        best = min(scores)
+        print(f"\n  {C('cy')}trend{RESET} {C('dim')}(taller = safer){RESET}  {C('ok')}{spark}{RESET}")
+        print(f"  {C('dim')}best score {best} · current {scores[-1]} · "
+              f"{len(scores)} audits tracked{RESET}")
     if len(hist) >= 2:
         d = hist[-1]["score"] - hist[-2]["score"]
         if d < 0:
@@ -3244,90 +3108,100 @@ def _quick_grade(caps, live=False):
     return scorecard(flat), flat
 
 
-def do_dashboard(state):
-    import select
-    refresh = 5
+def _dashboard_collect(state):
+    """Gather the whole live posture as plain data (no drawing), off the UI
+    thread. live=True skips the slow audits so the refresh never stalls; every
+    value is read live — nothing is assumed or faked."""
+    caps = probe_capabilities()
+    state["caps"] = caps
+    sc, flat = _quick_grade(caps, live=True)
+    bars = {"A": 1, "A-": 2, "B": 4, "C": 6, "D": 8, "F": 10}.get(sc["grade"], 5)
+    tracked = trackable_interfaces(caps)
+    exposed = any(not is_randomized_mac(i["mac"]) for i in tracked if i["mac"])
+    mac = ("exposed", "bad") if exposed else (("randomized", "ok") if tracked
+                                              else ("no physical NIC", "dim"))
+    bt = caps.get("bt")
+    bt_off = bool(bt) and bt.get("powered", "").lower() != "yes"
+    fw = os.path.exists(_lockdown_file(state))
+    worst = sorted([f for f in flat if f["sev"] in ("HIGH", "MED")],
+                   key=lambda f: -SEV_WEIGHT.get(f["sev"], 0))
+    worst_t = (worst[0]["title"], worst[0]["sev"]) if worst else None
+    lan_n = None
     try:
-        while True:
-            caps = probe_capabilities()
-            # live=True: skip the slow audits (checkupdates/SUID-find) so the
-            # 5s refresh never stalls — the full audit menu still covers them.
-            state["caps"] = caps
-            sc, flat = _quick_grade(caps, live=True)
-            clear(); banner()
-            gcol = C("ok") if sc["grade"].startswith("A") else C("warn") if sc["grade"] in ("B", "C") else C("bad")
-            bars = {"A": 1, "A-": 2, "B": 4, "C": 6, "D": 8, "F": 10}.get(sc["grade"], 5)
-            meter = C("ok") + "█" * (10 - bars) + gcol + "█" * bars + RESET
-            _bar("LIVE DASHBOARD", f"refresh {refresh}s · enter=exit", accent="ok")
-            print(f"\n  OPSEC   {meter}  {gcol}{BOLD}{sc['grade']}{RESET}   "
-                  f"{C('bad')}{sc['highs']}H {C('warn')}{sc['meds']}M {C('pu')}{sc['lows']}L{RESET}")
-            # live badges
-            tracked = trackable_interfaces(caps)
-            exposed = any(not is_randomized_mac(i["mac"]) for i in tracked if i["mac"])
-            mac_state = (C("bad") + "exposed" if exposed else
-                         C("ok") + "randomized" if tracked else C("dim") + "no physical NIC")
-            bt = caps.get("bt")
-            fw = os.path.exists(_lockdown_file(state))
-            print(f"  MAC     {mac_state}{RESET}    "
-                  f"BT {C('ok')+'off' if bt and bt.get('powered','').lower()!='yes' else C('warn')+'on'}{RESET}    "
-                  f"{C('ok')+'🛡 locked' if fw else C('dim')+'no lockdown'}{RESET}")
-            # worst finding
-            worst = sorted([f for f in flat if f["sev"] in ("HIGH", "MED")],
-                           key=lambda f: -SEV_WEIGHT.get(f["sev"], 0))
-            if worst:
-                print(f"  TOP     {sev_col(worst[0]['sev'])}{worst[0]['title']}{RESET}")
-            # LAN glance from snapshot
-            try:
-                with open(_snapshot_path(state)) as f:
-                    hosts = json.load(f)
-                print(f"  LAN     {len(hosts)} known hosts "
-                      f"{C('dim')}(last New-device snapshot){RESET}")
-            except Exception:
-                pass
-            # live connection posture (real, no root)
-            try:
-                conns = _parse_connections()
-                wan = [c for c in conns if c["kind"] == "wan"]
-                base = _load_conn_baseline(state)
-                cleart = sum(1 for c in wan if c["rport"] in _CLEARTEXT)
-                c2 = sum(1 for c in wan if c["rport"] in _SUSP_PORTS)
-                newc = 0
-                if base:
-                    for c in wan:
-                        nm = resolve_host(ip=c["rip"], lan=False, deep=False)["label"]
-                        rid = nm or (c["rip"].rsplit(".", 1)[0] if "." in c["rip"]
-                                     else ":".join(c["rip"].split(":")[:4]))
-                        if f"{c['proc']}|{rid}" not in base:
-                            newc += 1
-                parts = [f"{C('ok')}{len(wan)} out{RESET}"]
-                if c2:
-                    parts.append(f"{C('bad')}☠ {c2} C2-port{RESET}")
-                if cleart:
-                    parts.append(f"{C('bad')}⚠ {cleart} cleartext{RESET}")
-                if newc:
-                    parts.append(f"{C('warn')}◆ {newc} new{RESET}")
-                print("  NET     " + f"{C('dim')} · {RESET}".join(parts))
-            except Exception:
-                pass
-            # attack-log tally (over-the-air history)
-            try:
-                with open(_attacklog_path(state)) as f:
-                    na = sum(1 for ln in f if ln.strip())
-                if na:
-                    print(f"  ATTACKS {C('bad')}{na} logged{RESET} "
-                          f"{C('dim')}(al to review){RESET}")
-            except Exception:
-                pass
-            print(_line())
-            print(f"  {C('dim')}1 audit · cn connections · m threat monitor · 8 lockdown · e GO DARK · enter{RESET}")
-            if not _TTY:
-                return
-            r, _, _ = select.select([sys.stdin], [], [], refresh)
-            if r:
-                sys.stdin.readline()
-                return
-    except (KeyboardInterrupt, Exception):
+        with open(_snapshot_path(state)) as f:
+            lan_n = len(json.load(f))
+    except Exception as e:
+        _dbg(f"dashboard lan: {e}")
+    net = []
+    try:
+        conns = _parse_connections()
+        wan = [c for c in conns if c["kind"] == "wan"]
+        base = _load_conn_baseline(state)
+        cleart = sum(1 for c in wan if c["rport"] in _CLEARTEXT)
+        c2 = sum(1 for c in wan if c["rport"] in _SUSP_PORTS)
+        newc = 0
+        if base:
+            for c in wan:
+                nm = resolve_host(ip=c["rip"], lan=False, deep=False)["label"]
+                rid = nm or (c["rip"].rsplit(".", 1)[0] if "." in c["rip"]
+                             else ":".join(c["rip"].split(":")[:4]))
+                if f"{c['proc']}|{rid}" not in base:
+                    newc += 1
+        net.append((f"{len(wan)} out", "ok"))
+        if c2:
+            net.append((f"☠ {c2} C2-port", "bad"))
+        if cleart:
+            net.append((f"⚠ {cleart} cleartext", "bad"))
+        if newc:
+            net.append((f"◆ {newc} new", "warn"))
+    except Exception as e:
+        _dbg(f"dashboard net: {e}")
+    attacks = 0
+    try:
+        with open(_attacklog_path(state)) as f:
+            attacks = sum(1 for ln in f if ln.strip())
+    except Exception as e:
+        _dbg(f"dashboard attacks: {e}")
+    return dict(grade=sc["grade"], H=sc["highs"], M=sc["meds"], L=sc["lows"],
+                bars=bars, mac=mac, bt=("off" if bt_off else "on",
+                "ok" if bt_off else "warn"), fw=fw, worst=worst_t, lan=lan_n,
+                net=net, attacks=attacks)
+
+
+def _dashboard_print_once(D=None):
+    """Honest single-pass text render for non-interactive / piped use."""
+    if not D:
         return
+    banner()
+    gcol = C("ok") if str(D["grade"]).startswith("A") else C("warn") if D["grade"] in ("B", "C") else C("bad")
+    meter = C("ok") + "█" * (10 - D["bars"]) + gcol + "█" * D["bars"] + RESET
+    _bar("LIVE DASHBOARD", "one-shot (non-interactive)", accent="ok")
+    print(f"\n  OPSEC   {meter}  {gcol}{BOLD}{D['grade']}{RESET}   "
+          f"{C('bad')}{D['H']}H {C('warn')}{D['M']}M {C('pu')}{D['L']}L{RESET}")
+    tc = {"ok": C("ok"), "warn": C("warn"), "bad": C("bad"), "dim": C("dim")}
+    print(f"  MAC     {tc[D['mac'][1]]}{D['mac'][0]}{RESET}    "
+          f"BT {tc[D['bt'][1]]}{D['bt'][0]}{RESET}    "
+          f"{C('ok')+'🛡 locked' if D['fw'] else C('dim')+'no lockdown'}{RESET}")
+    if D["worst"]:
+        print(f"  TOP     {sev_col(D['worst'][1])}{D['worst'][0]}{RESET}")
+    if D["lan"] is not None:
+        print(f"  LAN     {D['lan']} known hosts")
+    if D["net"]:
+        print("  NET     " + f"{C('dim')} · {RESET}".join(
+            f"{tc.get(t, '')}{txt}{RESET}" for txt, t in D["net"]))
+    if D["attacks"]:
+        print(f"  ATTACKS {C('bad')}{D['attacks']} logged{RESET}")
+    print(_line())
+
+
+def do_dashboard(state):
+    if not _TTY:
+        _dashboard_print_once(_dashboard_collect(state))
+        return
+    scr = _DashboardScreen(state)
+    scr.run()
+    if scr.jump:                             # one-key jump to another screen
+        scr.jump(state)
 
 
 # ---------------------------------------------------------------------------
@@ -3345,32 +3219,39 @@ def do_dhcp_watch(state):
     if not _TTY:
         print("non-interactive: not run."); return
     dev = caps.get("route_dev") or ""
-    secs = 30
-    print(f"\n  watching {dev} {secs}s for DHCP offers (sending a renew in another")
-    print("  terminal speeds this up). Two servers = someone's poisoning your LAN.\n")
-    rc, o, e = run(["tshark", "-i", dev, "-a", f"duration:{secs}",
-                    "-Y", "dhcp.option.dhcp_message_type==2 || dhcp.option.dhcp_message_type==5",
-                    "-T", "fields", "-e", "dhcp.option.dhcp_server_id", "-e", "eth.src"], timeout=secs + 15)
-    servers = {}
-    for line in o.splitlines():
-        parts = (line.split("\t") + ["", ""])[:2]
-        sid, mac = parts[0].strip(), parts[1].strip()
-        if sid:
-            servers.setdefault(sid, set()).add(mac)
-    print(_line())
     gw = caps.get("gw", "")
+    secs = 30
+    print(f"\n  watching {dev} live for {secs}s  (+ extends · q stops early) for DHCP offers")
+    print("  (sending a renew in another terminal speeds this up). Two servers = poisoning.\n")
+    scr = _DhcpWatchScreen(state, dev, secs, gw)
+    scr.run()                                 # flicker-free live DHCP capture on the engine
+    _dhcp_watch_summary(state, scr.data(), gw)
+    ask(f"\n{C('dim')}enter…{RESET}")
+
+
+def _dhcp_watch_summary(state, D, gw):
+    """Honest post-run verdict for the rogue-DHCP detector."""
+    print(_line())
+    if not D:
+        print(f"  {C('warn')}watch ended before any capture window ran.{RESET}"); return
+    if D.get("err"):
+        print(f"  {C('bad')}capture failed: {D['err']}{RESET}")
+        print(f"  {C('dim')}No verdict is possible until tshark can capture.{RESET}")
+        return
+    servers = D.get("servers", [])
     if len(servers) > 1:
         print(f"  {C('bad')}⚠ {len(servers)} DHCP servers answered — possible rogue DHCP / MITM:{RESET}")
-        for sid, macs in servers.items():
-            star = "  ← your real gateway" if sid == gw else f"  {C('bad')}← UNEXPECTED{RESET}"
-            print(f"    server {C('hi')}{sid}{RESET}{star}  mac {', '.join(m for m in macs if m)}")
-        notify(state, "⚠ AEGIS: rogue DHCP", f"{len(servers)} DHCP servers on your LAN")
+        for s in servers:
+            star = "  ← your real gateway" if s["gw"] else f"  {C('bad')}← UNEXPECTED{RESET}"
+            print(f"    server {C('hi')}{s['sid']}{RESET}{star}  mac {', '.join(s['macs'])}")
+            if not s["gw"]:
+                _log_attack(state, "dhcp", src=(s["macs"][0] if s["macs"] else ""),
+                            detail=f"unexpected DHCP server {s['sid']}")
         print(f"\n  {C('ok')}defense: find/disable the rogue; use static IP or DHCP snooping.{RESET}")
     elif servers:
-        print(f"  {C('ok')}Single DHCP server ({list(servers)[0]}) — normal.{RESET}")
+        print(f"  {C('ok')}Single DHCP server ({servers[0]['sid']}) — normal.{RESET}")
     else:
         print(f"  {C('dim')}No DHCP traffic captured — trigger a lease renewal and retry.{RESET}")
-    ask(f"\n{C('dim')}enter…{RESET}")
 
 
 # ---------------------------------------------------------------------------
@@ -3382,30 +3263,44 @@ def do_beacon_flood(state):
     wifis, err = _wifi_gate(state)
     if not wifis:
         print(f"\n  {C('warn')}{err}{RESET}"); ask(f"\n{C('dim')}enter…{RESET}"); return
+    if not have("airodump-ng"):
+        print(f"\n  {C('bad')}airodump-ng not installed.{RESET}"); ask("enter…"); return
     if not _TTY:
         print("non-interactive: not run."); return
     iface = _pick_wifi(state, wifis)
-    print(f"\n  monitor + scan {iface} (~15s), counting unique APs. A sudden swarm of")
-    print("  dozens of new SSIDs is a beacon-flood (noise / hiding a real attack).\n")
+    secs = int(state["settings"].get("wifi_watch_secs", 25))
+    print(f"\n  live monitor + scan {iface} for {secs}s  (+ extends · q stops early),")
+    print("  counting unique APs as they appear. A sudden swarm of dozens of new")
+    print("  SSIDs is a beacon-flood (noise, often to mask another attack).\n")
     ok, mon = _start_monitor(iface)
     if not ok:
         print(f"  {C('bad')}monitor mode failed.{RESET}"); ask("enter…"); return
-    try:
-        aps = _airodump_scan(mon, 15, os.path.join(state["settings"]["workdir"], "aegis_scan"))
-    finally:
-        _stop_monitor(iface)
-    bssids = {a["bssid"] for a in aps}
-    essids = {a.get("essid", "") for a in aps if a.get("essid")}
+    scr = _BeaconFloodScreen(state, mon, iface, secs)
+    scr.run()                                 # flicker-free live airspace count on the engine
+    _beacon_flood_summary(state, scr.data(), secs)
+    ask(f"\n{C('dim')}enter…{RESET}")
+
+
+def _beacon_flood_summary(state, D, secs):
+    """Honest post-run verdict for the beacon-flood detector."""
     print(_line())
-    print(f"  saw {C('hi')}{len(bssids)}{RESET} APs / {len(essids)} distinct SSIDs in 15s.")
-    if len(bssids) > 80:
+    if not D:
+        print(f"  {C('warn')}scan ended before any window ran.{RESET}"); return
+    if D.get("err"):
+        print(f"  {C('bad')}scan failed: {D['err']}{RESET}")
+        print(f"  {C('dim')}No verdict is possible until airodump can scan.{RESET}")
+        return
+    el = max(1, int(D.get("elapsed", secs)))
+    b, e = D.get("bssids", 0), D.get("essids", 0)
+    peak = D.get("peak", 0)
+    print(f"  saw {C('hi')}{b}{RESET} APs / {e} distinct SSIDs in {el}s "
+          f"{C('dim')}(peak +{peak} new APs/s){RESET}.")
+    if D.get("flood"):
         print(f"\n  {C('bad')}⚠ unusually high AP count — possible beacon flood / fake-AP swarm.{RESET}")
-        notify(state, "⚠ AEGIS: beacon flood", f"{len(bssids)} APs in 15s")
         print(f"  {C('ok')}defense: it's usually noise to mask another attack — also run the")
-        print(f"  threat monitor (m) and rogue-AP (r) to see what it's hiding.{RESET}")
+        print(f"  threat monitor and rogue-AP scan to see what it's hiding.{RESET}")
     else:
         print(f"  {C('ok')}Normal AP density — no beacon flood detected.{RESET}")
-    ask(f"\n{C('dim')}enter…{RESET}")
 
 
 # ---------------------------------------------------------------------------
@@ -3474,81 +3369,61 @@ def do_beacon_monitor(state):
     connections to the same remote at a steady cadence over a window. Honest
     heuristic: counts distinct local ports (= distinct connections) per
     process↔remote, and the regularity of when they appear."""
-    import select
     window = int(state["settings"].get("beacon_window_secs", 90))
-    interval = 3
-    samples = max(4, window // interval)
-    # track per key: list of sample indices it appeared in, set of local ports
-    seen = {}   # key -> dict(name, idxs=set, lports=set, proc, host, port)
     clear(); banner()
-    _bar("BEACON MONITOR", f"watching {window}s for C2 heartbeat · enter=stop early", accent="pu")
-    print(f"\n  {C('dim')}sampling outbound connections every {interval}s…{RESET}")
-    print(f"  {C('dim')}a beacon = same process reconnecting to the same host on a steady beat.{RESET}\n")
-    collected = 0
-    try:
-        for i in range(samples):
-            for c in _parse_connections():
-                if c["kind"] != "wan":
-                    continue
-                nm = resolve_host(ip=c["rip"], lan=False, deep=False)["label"]
-                host = nm or c["rip"]
-                key = f"{c['proc']}|{host}"
-                e = seen.setdefault(key, dict(proc=c["proc"], host=host,
-                                              port=c["rport"], idxs=set(),
-                                              lports=set(), newports=set()))
-                e["idxs"].add(i)
-                lp = f"{c['lip']}:{c['lport']}"
-                # a port not seen in the previous sample = a fresh connection this tick
-                if lp not in e["lports"]:
-                    e["newports"].add((i, lp))
-                e["lports"].add(lp)
-            collected = i + 1
-            done = int((i + 1) / samples * 24)
-            sys.stdout.write(f"\r  {C('pu')}[{'█'*done}{'░'*(24-done)}]{RESET} "
-                             f"{C('dim')}{i+1}/{samples} samples · {len(seen)} hosts seen{RESET}  ")
-            sys.stdout.flush()
-            if not _TTY:
-                break
-            r, _, _ = select.select([sys.stdin], [], [], interval)
-            if r:
-                sys.stdin.readline()
-                break
-    except (KeyboardInterrupt, Exception):
-        pass
-    print("\n")
-    if collected < 3:
-        print(f"  {C('warn')}inconclusive — only {collected} sample(s) collected.{RESET}")
-        print(f"  {C('dim')}let it run the full window (don't press enter) to judge a beat.{RESET}")
-        ask(f"\n{C('dim')}enter…{RESET}"); return
-    # A beacon must RECUR over time with FRESH connections — not just hold many
-    # parallel sockets at once (that's normal browser/CDN behaviour).
+    _bar("BEACON MONITOR", f"watching {window}s for C2 heartbeat · q=stop early", accent="pu")
+    print(f"\n  {C('dim')}sampling outbound connections live — a beacon = same process")
+    print(f"  reconnecting to the same host on a steady beat.{RESET}")
+    if not _TTY:
+        print("non-interactive: live monitor not run."); return
+    scr = _BeaconMonitorScreen(state, window)
+    scr.run()                                 # flicker-free live sampling on the engine
+    _beacon_monitor_summary(state, scr.data())
+    ask(f"\n{C('dim')}enter…{RESET}")
+
+
+def _beacon_candidates(seen, collected):
+    """Shared beacon-pattern scorer: a beacon must RECUR over time with FRESH
+    connections, not merely hold many parallel sockets at once (normal CDN
+    behaviour). Returns (score, reconnects, ticks, recur, entry) worst-first."""
     cand = []
-    for key, e in seen.items():
-        reconnects = len(e["newports"])          # fresh connections opened over the window
+    for e in (seen or {}).values():
+        reconnects = len(e["newports"])             # fresh connections over the window
         ticks = len(set(i for i, _ in e["newports"]))  # distinct samples a new conn appeared
         recur = len(e["idxs"])
         is_beacon = (ticks >= max(3, collected // 2) and reconnects >= 3)
         if is_beacon or e["port"] in _SUSP_PORTS:
             cand.append((reconnects + ticks, reconnects, ticks, recur, e))
-    cand.sort(reverse=True)
-    if not cand:
+    cand.sort(key=lambda x: -x[0])
+    return cand
+
+
+def _beacon_monitor_summary(state, D):
+    """Honest post-run verdict for the C2 beacon monitor."""
+    print("\n")
+    if not D:
+        print(f"  {C('warn')}beacon monitor ended before sampling.{RESET}"); return
+    collected = D.get("collected", 0)
+    if collected < 3:
+        print(f"  {C('warn')}inconclusive — only {collected} sample(s) collected.{RESET}")
+        print(f"  {C('dim')}let it run the full window (don't press q) to judge a beat.{RESET}")
+        return
+    cands = D.get("cands", [])
+    if not cands:
         print(f"  {C('ok')}no beaconing pattern — nothing re-pinged one host on a steady beat.{RESET}")
-        print(f"  {C('dim')}({len(seen)} remote hosts seen; persistent single connections are normal.){RESET}")
-    else:
-        print(f"  {C('warn')}{len(cand)} possible beacon pattern(s){RESET} "
-              f"{C('dim')}(repeated fresh connections to one host){RESET}\n")
-        for score, reconnects, ticks, recur, e in cand[:8]:
-            tag = (C("bad") + "☠ C2 PORT" + RESET) if e["port"] in _SUSP_PORTS else ""
-            print(f"  {C('warn')}{e['proc']:<16}{RESET} → {C('txt')}{e['host']}{RESET}"
-                  f"{C('dim')}:{e['port']}{RESET}  {tag}")
-            print(f"    {C('dim')}{reconnects} fresh connection(s) across {ticks}/{collected} "
-                  f"samples — steady re-contact{RESET}")
-            if ticks >= collected // 2 or e["port"] in _SUSP_PORTS:
-                notify(state, "AEGIS: possible beacon",
-                       f"{e['proc']} re-connecting to {e['host']}:{e['port']}")
-        print(f"\n  {C('dim')}note: a steady heartbeat to an unknown host is a classic implant "
-              f"signature. A browser/updater polling a CDN can look similar — judge the host.{RESET}")
-    ask(f"\n{C('dim')}enter…{RESET}")
+        print(f"  {C('dim')}({D.get('hosts', 0)} remote hosts seen; persistent single "
+              f"connections are normal.){RESET}")
+        return
+    print(f"  {C('warn')}{len(cands)} possible beacon pattern(s){RESET} "
+          f"{C('dim')}(repeated fresh connections to one host){RESET}\n")
+    for c in cands[:8]:
+        tag = (C("bad") + "☠ C2 PORT" + RESET) if c["susp"] else ""
+        print(f"  {C('warn')}{c['proc']:<16}{RESET} → {C('txt')}{c['host']}{RESET}"
+              f"{C('dim')}:{c['port']}{RESET}  {tag}")
+        print(f"    {C('dim')}{c['reconnects']} fresh connection(s) across {c['ticks']}/{collected} "
+              f"samples — steady re-contact{RESET}")
+    print(f"\n  {C('dim')}note: a steady heartbeat to an unknown host is a classic implant "
+          f"signature. A browser/updater polling a CDN can look similar — judge the host.{RESET}")
 
 
 def _split_hostport(hp):
@@ -3626,112 +3501,105 @@ def _parse_connections():
     return conns
 
 
-def do_connections(state):
-    """Live map of who YOUR machine is talking to — process, remote name, IP, port.
-    Learns a baseline so first-seen phone-homes + C2 ports stand out."""
-    import select
-    refresh = 6
-    baseline = _load_conn_baseline(state)
-    first_run = not baseline
-    notified = set()
-    try:
-        while True:
-            conns = _parse_connections()
-            wan = [c for c in conns if c["kind"] == "wan"]
-            lan = [c for c in conns if c["kind"] == "lan"]
-            loop = [c for c in conns if c["kind"] == "loopback"]
-            clear(); banner()
-            _bar("CONNECTION MAP", f"who you're talking to · refresh {refresh}s · enter=exit",
-                 accent="cy")
-            ncle = 0
-            newhits, susphits = [], []
-            print(f"\n  {C('hi')}↗ OUTBOUND / EXTERNAL{RESET}  "
-                  f"{C('dim')}({len(wan)} live WAN connections){RESET}")
-            if not wan:
-                print(f"    {C('dim')}nothing talking to the internet right now.{RESET}")
-            # strongest signal first: group by remote name
-            seen = []
-            for c in sorted(wan, key=lambda x: (x["proc"], x["rip"])):
-                nm = resolve_host(ip=c["rip"], lan=False, deep=False)["label"]
-                port = c["rport"]
-                who = nm or c["rip"]
-                # baseline key: process + stable remote identity (name or /24 of IP)
-                rid = nm or (c["rip"].rsplit(".", 1)[0] if "." in c["rip"]
-                             else ":".join(c["rip"].split(":")[:4]))
-                bkey = f"{c['proc']}|{rid}"
-                is_new = bkey not in baseline
-                baseline.setdefault(bkey, datetime.now().isoformat(timespec="seconds"))
-                clear_tag = ""
-                if port in _SUSP_PORTS:
-                    susphits.append((c["proc"], who, port))
-                    clear_tag = f"  {C('bad')}☠ {_SUSP_PORTS[port]}{RESET}"
-                elif port in _CLEARTEXT:
-                    ncle += 1
-                    clear_tag = f"  {C('bad')}⚠ {_CLEARTEXT[port]} CLEARTEXT{RESET}"
-                elif port in _PORT_NOTE:
-                    clear_tag = f"  {C('dim')}{_PORT_NOTE[port]}{RESET}"
-                if who == c["rip"] and c["rip"].count(":") >= 2:
-                    who = f"[{c['rip']}]"
-                flag = ""
-                if is_new and not first_run:
-                    flag = f" {C('warn')}◆ NEW{RESET}"
-                    newhits.append((c["proc"], nm or c["rip"], port))
-                row = (f"    {C('ok')}{c['proc']:<16}{RESET} → "
-                       f"{C('txt')}{who}{RESET}{C('dim')}:{port}{RESET}{flag}")
-                if nm and nm != c["rip"]:
-                    row += f"  {C('dim')}[{c['rip']}]{RESET}"
-                print(row + clear_tag)
-                seen.append(c["rip"])
-            # anomaly callouts
-            if susphits:
-                print(f"\n  {C('bad')}{BOLD}☠ SUSPICIOUS PORT{RESET}  "
-                      f"{C('dim')}(backdoor/C2/Tor signatures){RESET}")
-                for pr, wh, po in susphits[:6]:
-                    print(f"    {C('bad')}{pr} → {wh}:{po}  {_SUSP_PORTS.get(po,'')}{RESET}")
-                    if (pr, po) not in notified:
-                        notify(state, "☠ AEGIS: suspicious connection",
-                               f"{pr} → {wh}:{po} ({_SUSP_PORTS.get(po,'')})", urgent=True)
-                        notified.add((pr, po))
-            if newhits:
-                print(f"\n  {C('warn')}◆ FIRST-SEEN phone-home{RESET}  "
-                      f"{C('dim')}(process talking somewhere new since last baseline){RESET}")
-                for pr, wh, po in newhits[:6]:
-                    print(f"    {C('warn')}{pr} → {wh}:{po}{RESET}")
-                    if (pr, wh) not in notified:
-                        notify(state, "◆ AEGIS: new outbound connection",
-                               f"{pr} → {wh}:{po}")
-                        notified.add((pr, wh))
-            if lan:
-                print(f"\n  {C('hi')}⇄ LOCAL NETWORK{RESET}  {C('dim')}({len(lan)} LAN connections){RESET}")
-                for c in sorted(lan, key=lambda x: x["rip"]):
-                    nm = resolve_host(ip=c["rip"], lan=True, deep=False)["label"]
-                    who = nm or c["rip"]
-                    if who == c["rip"] and c["rip"].count(":") >= 2:
-                        who = f"[{c['rip']}]"
-                    print(f"    {C('ok')}{c['proc']:<16}{RESET} ⇄ "
-                          f"{C('txt')}{who}{RESET}{C('dim')}:{c['rport']}{RESET}")
-            if loop:
-                print(f"\n  {C('dim')}↺ {len(loop)} loopback (local IPC) — not leaving the box.{RESET}")
-            print(_line())
-            msg = f"  {C('dim')}{len(wan)} external · {len(lan)} LAN · {len(loop)} local"
-            if ncle:
-                msg = f"  {C('bad')}⚠ {ncle} CLEARTEXT connection(s) — unencrypted, snoopable{RESET}" + \
-                      f"{C('dim')} · {len(wan)} external"
-            print(msg + f"{RESET}")
-            _save_conn_baseline(state, baseline)
-            if first_run:
-                print(f"  {C('dim')}baseline learned ({len(baseline)} process↔host pairs) — "
-                      f"future first-seen phone-homes will flag ◆ NEW.{RESET}")
-                first_run = False
-            print(f"  {C('dim')}process → remote. ☠ = backdoor/C2 port · ⚠ = cleartext · ◆ = new. enter to exit.{RESET}")
-            if not _TTY:
-                return
-            r, _, _ = select.select([sys.stdin], [], [], refresh)
-            if r:
-                sys.stdin.readline()
-                return
-    except (KeyboardInterrupt, Exception):
+def _connections_collect(state):
+    """Who YOUR machine is talking to, as data (off the UI thread). Learns a
+    baseline on `state` so first-seen phone-homes + C2 ports stand out, and
+    fires one notification per new/suspicious pair. All live, nothing faked."""
+    baseline = state.get("_conn_baseline")
+    if baseline is None:
+        baseline = _load_conn_baseline(state) or {}    # tolerate a null/empty file
+        state["_conn_baseline"] = baseline
+        state["_conn_firstrun"] = not baseline
+        state["_conn_notified"] = set()
+    first_run = state.get("_conn_firstrun", False)
+    notified = state["_conn_notified"]
+    conns = _parse_connections()
+    wan = [c for c in conns if c["kind"] == "wan"]
+    lan = [c for c in conns if c["kind"] == "lan"]
+    loop = [c for c in conns if c["kind"] == "loopback"]
+    rows, susphits, newhits, ncle = [], [], [], 0
+    for c in wan:
+        nm = resolve_host(ip=c["rip"], lan=False, deep=False)["label"]
+        port = c["rport"]; who = nm or c["rip"]
+        rid = nm or (c["rip"].rsplit(".", 1)[0] if "." in c["rip"]
+                     else ":".join(c["rip"].split(":")[:4]))
+        bkey = f"{c['proc']}|{rid}"
+        is_new = bkey not in baseline
+        baseline.setdefault(bkey, datetime.now().isoformat(timespec="seconds"))
+        tag, sev = ("", "dim"), 0
+        if port in _SUSP_PORTS:
+            tag, sev = (f"☠ {_SUSP_PORTS[port]}", "bad"), 3
+            susphits.append((c["proc"], who, port))
+        elif port in _CLEARTEXT:
+            tag, sev = (f"⚠ {_CLEARTEXT[port]} CLEARTEXT", "bad"), 2; ncle += 1
+        elif port in _PORT_NOTE:
+            tag = (_PORT_NOTE[port], "dim")
+        new = False
+        if is_new and not first_run:
+            new = True; sev = max(sev, 1)
+            newhits.append((c["proc"], nm or c["rip"], port))
+        if who == c["rip"] and c["rip"].count(":") >= 2:
+            who = f"[{c['rip']}]"
+        rows.append(dict(proc=c["proc"], who=who, ip=c["rip"], port=port,
+                         tag=tag, new=new, sev=sev))
+    rows.sort(key=lambda r: (-r["sev"], r["proc"]))        # worst first, sticky
+    for pr, wh, po in susphits:
+        if (pr, po) not in notified:
+            notify(state, "☠ AEGIS: suspicious connection",
+                   f"{pr} → {wh}:{po} ({_SUSP_PORTS.get(po,'')})", urgent=True)
+            notified.add((pr, po))
+    for pr, wh, po in newhits:
+        if (pr, wh) not in notified:
+            notify(state, "◆ AEGIS: new outbound connection", f"{pr} → {wh}:{po}")
+            notified.add((pr, wh))
+    lanrows = []
+    for c in sorted(lan, key=lambda x: x["rip"]):
+        nm = resolve_host(ip=c["rip"], lan=True, deep=False)["label"]
+        who = nm or c["rip"]
+        if who == c["rip"] and c["rip"].count(":") >= 2:
+            who = f"[{c['rip']}]"
+        lanrows.append((c["proc"], who, c["rport"]))
+    _save_conn_baseline(state, baseline)
+    if first_run:
+        state["_conn_firstrun"] = False
+    return dict(rows=rows, lan=lanrows, loop=len(loop), wan=len(wan),
+                susp=susphits, new=newhits, cleartext=ncle, first_run=first_run,
+                baseline_n=len(baseline))
+
+
+def _connections_print_once(D=None):
+    """Honest single-pass text render for non-interactive use."""
+    if not D:
         return
+    banner()
+    _bar("CONNECTION MAP", "one-shot (non-interactive)", accent="cy")
+    print(f"\n  {C('hi')}↗ OUTBOUND / EXTERNAL{RESET} {C('dim')}({D['wan']} WAN){RESET}")
+    if not D["rows"]:
+        print(f"    {C('dim')}nothing talking to the internet right now.{RESET}")
+    tc = {"ok": C("ok"), "warn": C("warn"), "bad": C("bad"), "dim": C("dim")}
+    for r in D["rows"]:
+        flag = f" {C('warn')}◆NEW{RESET}" if r["new"] else ""
+        tg = f"  {tc.get(r['tag'][1], '')}{r['tag'][0]}{RESET}" if r["tag"][0] else ""
+        print(f"    {C('ok')}{r['proc'][:16]:<16}{RESET} → {r['who']}:{r['port']}{flag}{tg}")
+    if D["lan"]:
+        print(f"\n  {C('hi')}⇄ LOCAL NETWORK{RESET} {C('dim')}({len(D['lan'])}){RESET}")
+        for proc, who, port in D["lan"]:
+            print(f"    {C('ok')}{proc[:16]:<16}{RESET} ⇄ {who}:{port}")
+    print(_line())
+    tail = f"{D['wan']} external · {len(D['lan'])} LAN · {D['loop']} local"
+    if D["cleartext"]:
+        tail = f"{C('bad')}⚠ {D['cleartext']} CLEARTEXT{RESET} · " + tail
+    print("  " + tail)
+
+
+def do_connections(state):
+    if not _TTY:
+        _connections_print_once(_connections_collect(state))
+        return
+    scr = _ConnectionsScreen(state)
+    scr.run()
+    if scr.jump:
+        scr.jump(state)
 
 
 # ---------------------------------------------------------------------------
@@ -3862,48 +3730,42 @@ def do_karma(state):
     if not _TTY:
         print("non-interactive: not run."); return
     iface = _pick_wifi(state, wifis)
-    secs = 25
-    print(f"\n  monitor on {iface}, {secs}s. A karma/MANA rogue answers probe requests")
-    print("  for MANY different network names from ONE radio — to lure any device.\n")
+    secs = int(state["settings"].get("wifi_watch_secs", 25))
+    print(f"\n  monitor on {iface}, live for {secs}s  (+ extends · q stops early). A karma/MANA")
+    print("  rogue answers probe requests for MANY names from ONE radio — to lure any device.\n")
     ok, mon = _start_monitor(iface)
     if not ok:
         print(f"  {C('bad')}monitor mode failed.{RESET}"); ask("enter…"); return
-    import threading
-    hop = threading.Event()
-    def _h():
-        i = 0
-        while not hop.is_set():
-            run(["iw", "dev", mon, "set", "channel",
-                 str(CHANNELS_24[i % len(CHANNELS_24)])], timeout=3)
-            i += 1; hop.wait(0.75)
-    threading.Thread(target=_h, daemon=True).start()
-    bssid_ssids = {}
-    try:
-        # subtype 0x05 = probe response
-        rc, o, e = run(["tshark", "-i", mon, "-a", f"duration:{secs}",
-                        "-Y", "wlan.fc.type_subtype==0x05",
-                        "-T", "fields", "-e", "wlan.sa", "-e", "wlan.ssid"], timeout=secs + 15)
-        for line in o.splitlines():
-            parts = (line.split("\t") + ["", ""])[:2]
-            sa, ssid = parts[0].strip(), parts[1].strip()
-            if sa and ssid:
-                bssid_ssids.setdefault(sa, set()).add(ssid)
-    finally:
-        hop.set(); _stop_monitor(iface)
+    scr = _KarmaScreen(state, mon, iface, secs)
+    scr.run()                                 # flicker-free live probe-response capture
+    _karma_summary(state, scr.data())
+    ask(f"\n{C('dim')}enter…{RESET}")
+
+
+def _karma_summary(state, D):
+    """Honest post-run verdict for the karma/MANA evil-twin detector."""
     print(_line())
-    suspects = {b: s for b, s in bssid_ssids.items() if len(s) >= 5}
+    if not D:
+        print(f"  {C('warn')}watch ended before any capture window ran.{RESET}"); return
+    if D.get("err"):
+        print(f"  {C('bad')}capture failed: {D['err']}{RESET}")
+        print(f"  {C('dim')}No verdict is possible until tshark can capture.{RESET}")
+        return
+    suspects = D.get("suspects", [])
     if suspects:
         print(f"  {C('bad')}⚠ KARMA/MANA SUSPECTS — one radio answering for many SSIDs:{RESET}")
-        for b, ssids in sorted(suspects.items(), key=lambda x: -len(x[1])):
-            vend = oui_vendor(b) if not is_randomized_mac(b) else "SPOOFED"
-            print(f"    {C('hi')}{b}{RESET} {C('dim')}[{vend}]{RESET} answered for "
-                  f"{C('bad')}{len(ssids)}{RESET} networks: {C('txt')}{', '.join(list(ssids)[:6])}…{RESET}")
-        notify(state, "⚠ AEGIS: karma/evil-twin AP", f"{len(suspects)} AP(s) impersonating many SSIDs", urgent=True)
+        for s in suspects:
+            print(f"    {C('hi')}{s['bssid']}{RESET} {C('dim')}[{s['vendor']}]{RESET} answered for "
+                  f"{C('bad')}{s['count']}{RESET} networks: {C('txt')}{', '.join(s['sample'])}…{RESET}")
+            _log_attack(state, "karma", src=s["bssid"], src_vendor=s["vendor"],
+                        detail=f"answered for {s['count']} SSIDs")
         print(f"\n  {C('ok')}defense: don't auto-join open networks; this AP will pretend to be")
         print(f"  any network your device asks for. Forget saved open SSIDs.{RESET}")
     else:
         print(f"  {C('ok')}No karma/MANA pattern — no AP answering for many SSIDs.{RESET}")
-    ask(f"\n{C('dim')}enter…{RESET}")
+        if not D.get("beacons", 0):
+            print(f"  {C('dim')}0 beacons heard too — verify monitor mode / range; that makes this")
+            print(f"  inconclusive, not an all-clear.{RESET}")
 
 
 # ---------------------------------------------------------------------------
@@ -3921,36 +3783,49 @@ def do_eapol_watch(state):
         print("non-interactive: not run."); return
     iface = _pick_wifi(state, wifis)
     secs = state["settings"].get("wifi_watch_secs", 25)
-    print(f"\n  monitor on {iface}, {secs}s. Watches for EAPOL (4-way handshake) frames.")
-    print("  A burst — especially right after deauths — means someone is forcing")
-    print("  reconnects to capture a handshake to crack offline (LANCUT's play).\n")
+    print(f"\n  monitor on {iface}, live for {secs}s  (+ extends · q stops early).")
+    print("  Watches for EAPOL (4-way handshake) frames. A burst — especially right")
+    print("  after deauths — means someone is forcing reconnects to capture a")
+    print("  handshake to crack offline (LANCUT's play).\n")
     ok, mon = _start_monitor(iface)
     if not ok:
         print(f"  {C('bad')}monitor mode failed.{RESET}"); ask("enter…"); return
-    eapol = 0; deauth = 0
-    try:
-        rc, o, e = run(["tshark", "-i", mon, "-a", f"duration:{secs}",
-                        "-Y", "eapol || wlan.fc.type_subtype==0x0c",
-                        "-T", "fields", "-e", "wlan.fc.type_subtype", "-e", "eapol.type"], timeout=secs + 15)
-        for line in o.splitlines():
-            if "\t" in line and line.split("\t")[1].strip():
-                eapol += 1
-            elif line.strip():
-                deauth += 1
-    finally:
-        _stop_monitor(iface)
+    scr = _EapolWatchScreen(state, mon, iface, secs)
+    scr.run()                                 # flicker-free live capture on the engine
+    _eapol_watch_summary(state, scr.data(), secs)
+    ask(f"\n{C('dim')}enter…{RESET}")
+
+
+def _eapol_watch_summary(state, D, secs):
+    """Honest post-run verdict for the handshake-harvest watch."""
     print(_line())
+    if not D:
+        print(f"  {C('warn')}watch ended before any capture window ran.{RESET}"); return
+    if D.get("err"):
+        print(f"  {C('bad')}capture failed: {D['err']}{RESET}")
+        print(f"  {C('dim')}No verdict is possible until tshark can capture.{RESET}")
+        return
+    el = max(1, int(D.get("elapsed", secs)))
+    eapol, deauth = D.get("eapol", 0), D.get("deauth", 0)
     if eapol == 0:
         print(f"  {C('ok')}No EAPOL handshake frames seen — no capture activity this window.{RESET}")
-    else:
-        hot = eapol >= 8 or (eapol >= 4 and deauth >= 4)
-        head = f"{C('bad')}⚠ HANDSHAKE CAPTURE LIKELY" if hot else f"{C('warn')}EAPOL activity"
-        print(f"  {head}{RESET}: {eapol} EAPOL frames, {deauth} deauths in {secs}s")
-        if hot:
-            notify(state, "⚠ AEGIS: handshake capture", f"{eapol} EAPOL + {deauth} deauth frames", urgent=True)
-            print(f"\n  {C('bad')}deauths + a burst of handshakes = active capture-to-crack.{RESET}")
-            print(f"  {C('ok')}defense: WPA3/SAE (no capturable 4-way PSK) + a strong passphrase.{RESET}")
-    ask(f"\n{C('dim')}enter…{RESET}")
+        if not D.get("beacons", 0):
+            print(f"  {C('dim')}Also 0 beacons heard — verify monitor mode / range / channel;")
+            print(f"  that makes this inconclusive, not an all-clear.{RESET}")
+        return
+    hot = D.get("hot", False)
+    head = f"{C('bad')}⚠ HANDSHAKE CAPTURE LIKELY" if hot else f"{C('warn')}EAPOL activity"
+    print(f"  {head}{RESET}: {eapol} EAPOL frames, {deauth} deauths in {el}s")
+    for ap in D.get("aps", [])[:6]:
+        label = ap["bssid"] or "(unknown AP)"
+        ven = oui_vendor(ap["bssid"]) if ap["bssid"] else ""
+        print(f"    {C('hi')}{label}{RESET}{(' [' + ven + ']') if ven else ''}  "
+              f"{C('warn')}{ap['eapol']} EAPOL{RESET} · {ap['deauth']} deauth")
+        _log_attack(state, "eapol", bssid=ap["bssid"],
+                    detail=f"{ap['eapol']} EAPOL + {ap['deauth']} deauth in {el}s")
+    if hot:
+        print(f"\n  {C('bad')}deauths + a burst of handshakes = active capture-to-crack.{RESET}")
+        print(f"  {C('ok')}defense: WPA3/SAE (no capturable 4-way PSK) + a strong passphrase.{RESET}")
 
 
 # ---------------------------------------------------------------------------
@@ -4174,220 +4049,25 @@ def _deauth_flow(sa, n, vend, victim, onap="", rate=None):
 
 
 def do_omniview(state):
-    import select, threading, glob
-    caps = state["caps"]
+    """See everything at once — airspace, deauth attacks, BLE, LAN — flicker-free.
+    Heavy capture + CSV parsing run on worker threads; the UI only renders."""
     if not _TTY:
         print("non-interactive: not run."); return
-    have_air = bool(caps.get("wifi")) and bool(caps.get("root"))
-    clear(); banner()
-    _bar("OMNIVIEW · SEE EVERYTHING", "starting…", accent="bad")
+    caps = state["caps"]
     if caps.get("wifi") and not caps.get("root"):
-        print(f"\n  {C('warn')}WiFi airspace + deauth attribution need sudo — will show BLE + LAN")
-        print(f"  only. For the FULL picture: sudo python3 ~/CLAUDE/aegis.py{RESET}")
-        time.sleep(1.5)
-    stop = threading.Event()
-    attackers = {}; atk_lock = threading.Lock()
-    ble = {}; ble_lock = threading.Lock()
-    procs = []; mon = None; iface = None
-    prefix = os.path.join(state["settings"]["workdir"], "aegis_omni")
-    if have_air:
-        iface = _pick_wifi(state, caps["wifi"])
-        print(f"\n  {C('dim')}putting {iface} in monitor mode…{RESET}")
-        ok, mon = _start_monitor(iface)
-        if ok:
-            for f in glob.glob(prefix + "*"):
-                try:
-                    os.remove(f)
-                except Exception:
-                    pass
-            procs.append(subprocess.Popen(
-                ["airodump-ng", "--write-interval", "1", "-w", prefix, "--output-format", "csv", mon],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
-
-            def _deauth_reader():
-                try:
-                    p = subprocess.Popen(
-                        ["tshark", "-i", mon, "-l", "-Y",
-                         "wlan.fc.type_subtype==0x0c || wlan.fc.type_subtype==0x0a",
-                         "-T", "fields", "-e", "wlan.sa", "-e", "wlan.da", "-e", "wlan.bssid"],
-                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-                    procs.append(p)
-                    for line in p.stdout:
-                        if stop.is_set():
-                            break
-                        parts = (line.split("\t") + ["", "", ""])[:3]
-                        sa, da, bssid = (x.strip() for x in parts)
-                        if not sa:
-                            continue
-                        with atk_lock:
-                            a = attackers.setdefault(sa, dict(n=0, targets=set(), bssids=set()))
-                            a["n"] += 1
-                            if da and da.lower() != "ff:ff:ff:ff:ff:ff":
-                                a["targets"].add(da)
-                            elif da:
-                                a["targets"].add("broadcast")
-                            if bssid:
-                                a["bssids"].add(bssid)
-                except Exception:
-                    pass
-            threading.Thread(target=_deauth_reader, daemon=True).start()
-        else:
-            have_air = False
-    if caps.get("bt"):
-        def _ble_reader():
-            while not stop.is_set():
-                try:
-                    found = _ble_pass(6)
-                    with ble_lock:
-                        ble.clear(); ble.update(found)
-                except Exception:
-                    pass
-                stop.wait(3)
-        threading.Thread(target=_ble_reader, daemon=True).start()
-    lan = _lan_hosts(caps)
-    known = {s.lower() for s in state["settings"].get("known_ssids", [])}
-    cyc = 0
-    prev_counts = {}
-    prev_t = time.time()
-    REFRESH = 3
-    try:
-        while True:
-            cyc += 1
-            aps = []; clients = []
-            if have_air:
-                aps, clients = _parse_airodump_text(read_text(prefix + "-01.csv"))
-            with atk_lock:
-                atk = dict(attackers)
-            with ble_lock:
-                bl = dict(ble)
-            if cyc % 6 == 0:
-                lan = _lan_hosts(caps)
-            bss2ess = {a["bssid"]: a["essid"] for a in aps if a.get("essid")}
-            mac2ip = {m.lower(): ip for ip, m in lan.items()}
-            # ---- render ----
-            clear(); banner()
-            n_atk = len(atk)
-            head = f"{C('bad')}⚠ {n_atk} deauth src" if atk else f"{C('ok')}no deauth"
-            _bar("OMNIVIEW · SEE EVERYTHING", "enter=exit", accent="bad")
-            print(f"  {head}{RESET}  {C('dim')}·{RESET}  "
-                  f"{C('cy')}{len(aps)} APs{RESET} {C('dim')}·{RESET} "
-                  f"{C('cy')}{len(clients)} clients{RESET} {C('dim')}·{RESET} "
-                  f"{C('pu')}{len(bl)} BLE{RESET} {C('dim')}·{RESET} "
-                  f"{C('ok')}{len(lan)} LAN{RESET}")
-            print(_line())
-            # who's deauthing WHOM — any attacker/victim in range, not just you
-            if atk:
-                now = time.time()
-                dt = max(0.5, now - prev_t)
-                tot = sum(a["n"] for a in atk.values())
-                rate_tot = round(sum(max(0, a["n"] - prev_counts.get(sa, 0)) for sa, a in atk.items()) / dt, 1)
-                print(f"  {C('bad')}{BOLD}DEAUTH ATTACKS{RESET}  "
-                      f"{C('dim')}{tot} pkts total · {C('bad')}{rate_tot}/s now{C('dim')} · "
-                      f"{len(atk)} attacker(s){RESET}")
-                mine_mac = {i["mac"].lower() for i in caps["ifaces"] if i["mac"]}
-                for sa, a in sorted(atk.items(), key=lambda x: -x[1]["n"])[:6]:
-                    vend = oui_vendor(sa) if not is_randomized_mac(sa) else "SPOOFED"
-                    bss = next(iter(a["bssids"]), "")
-                    apname = bss2ess.get(bss, "")
-                    tgts = list(a["targets"])
-                    at_you = any(t.lower() in mine_mac for t in tgts)
-                    vmac = tgts[0] if tgts and tgts[0] != "broadcast" else ""
-                    if at_you:
-                        victim = "YOU"
-                    elif vmac:
-                        vip = mac2ip.get(vmac.lower(), "")
-                        vv = oui_vendor(vmac) if not is_randomized_mac(vmac) else ""
-                        extra = ", ".join(x for x in (vip, vv) if x)
-                        victim = f"{vmac}" + (f" ({extra})" if extra else "")
-                    elif apname:
-                        victim = f"all clients of {apname}"
-                    else:
-                        victim = "everyone (broadcast)"
-                    rate = round(max(0, a["n"] - prev_counts.get(sa, 0)) / dt, 1)
-                    print(_deauth_flow(sa, a["n"], vend, victim, apname or bss, rate=rate))
-                    if a["n"] - prev_counts.get(sa, 0) > 0:
-                        _log_attack(state, "deauth", src=sa, src_vendor=vend,
-                                    target=victim, bssid=bss, essid=apname,
-                                    detail=f"omniview {a['n']} pkts")
-                prev_counts = {sa: a["n"] for sa, a in atk.items()}
-                prev_t = now
-                print(_line())
-            elif have_air:
-                if aps:
-                    print(f"  {C('ok')}radio OK — capturing (seeing {len(aps)} APs) · {C('dim')}0 deauth on air{RESET}")
-                    print(f"  {C('dim')}OMNIVIEW hops across many channels and can miss a short burst.")
-                    print(f"  Use [x] and pin the exact target channel for an ESP8266 test.{RESET}")
-                else:
-                    print(f"  {C('warn')}0 APs seen — this card isn't capturing (monitor failed, wrong")
-                    print(f"  card, or it's the one LANCUT is using). Pick the other card.{RESET}")
-                print(_line())
-            def _ipcol(mac):
-                ip = mac2ip.get((mac or "").lower(), "")
-                return (f" {C('ok')}{ip:<15}{RESET}" if ip
-                        else f" {C('dim')}off-LAN/enc    {RESET}")
-            # top APs
-            if aps:
-                aps.sort(key=lambda a: int(a["power"]) if a["power"].lstrip("-").isdigit() else -99, reverse=True)
-                print(f"  {C('cy')}AIRSPACE — access points  {C('dim')}(IP = if on your LAN){RESET}")
-                for a in aps[:8]:
-                    ess = (a["essid"] or "(hidden)")[:16]
-                    mine = known and a["essid"].lower() in known
-                    tag = f" {C('ok')}◄yours{RESET}" if mine else ""
-                    sec = "WPA3" if "WPA3" in a["privacy"] else "WPA2" if "WPA2" in a["privacy"] else \
-                          "WEP" if "WEP" in a["privacy"] else "OPN" if "OPN" in a["privacy"] else a["privacy"][:4]
-                    print(f"    {_pwr_col(a['power'])}{a['power']:>4}{RESET} {C('dim')}{sec:<4}{RESET} "
-                          f"{C('txt')}{ess:<16}{RESET}{_ipcol(a['bssid'])}{tag}")
-            # clients
-            if clients:
-                print(f"  {C('pu')}CLIENTS — devices on the air  {C('dim')}(IP = if on your LAN){RESET}")
-                for cl in sorted(clients, key=lambda x: int(x['power']) if x['power'].lstrip('-').isdigit() else -99, reverse=True)[:5]:
-                    ap = cl["bssid"] if cl["bssid"] and cl["bssid"] != "(not associated)" else "roaming"
-                    print(f"    {_pwr_col(cl['power'])}{cl['power']:>4}{RESET} {C('dim')}{cl['mac']}{RESET}"
-                          f"{_ipcol(cl['mac'])} {C('dim')}→ {ap[:14]}{RESET}")
-            # BLE
-            if bl:
-                print(f"  {C('pu')}BLUETOOTH — devices nearby  {C('dim')}(BLE has no IP){RESET}")
-                for mac, d in sorted(bl.items(), key=lambda x: (x[1].get('rssi') or -99), reverse=True)[:5]:
-                    nm = (d.get("name") or "")[:20]
-                    rssi = d.get("rssi")
-                    ipm = mac2ip.get(mac.lower(), "")
-                    iptag = f" {C('ok')}{ipm}{RESET}" if ipm else f" {C('dim')}(no IP){RESET}"
-                    print(f"    {_pwr_col(rssi if rssi is not None else -99)}{str(rssi or '?'):>4}{RESET} "
-                          f"{C('dim')}{mac}{RESET} {C('txt')}{nm:<20}{RESET}{iptag}")
-            # LAN
-            if lan:
-                print(f"  {C('ok')}LAN — hosts on your network{RESET}")
-                for ip in sorted(lan, key=lambda x: tuple(int(p) for p in x.split('.')))[:6]:
-                    print(f"    {C('hi')}{ip:<15}{RESET} {C('dim')}{lan[ip]}{RESET} "
-                          f"{C('txt')}{oui_vendor(lan[ip]) or ''}{RESET}")
-            print(_line())
-            print(f"  {C('ok')}IP shown{RESET}{C('dim')} = device on YOUR LAN · "
-                  f"{C('dim')}off-LAN/enc = other network (encrypted) · BLE has no IP{RESET}")
-            print(f"  {C('dim')}refreshing… press enter to exit"
-                  f"{'  ·  (BLE/LAN update every few seconds)' if not have_air else ''}{RESET}")
-            r, _, _ = select.select([sys.stdin], [], [], REFRESH)
-            if r:
-                sys.stdin.readline()
-                break
-    except (KeyboardInterrupt, Exception):
-        pass
-    finally:
-        stop.set()
-        for p in procs:
-            try:
-                p.terminate()
-            except Exception:
-                pass
-        if mon and iface:
-            _stop_monitor(iface)
-        for f in glob.glob(prefix + "*"):
-            try:
-                os.remove(f)
-            except Exception:
-                pass
-    if atk:
-        print(f"\n  {C('bad')}{len(atk)} deauth source(s) seen this session.{RESET}")
-    ask(f"\n{C('dim')}enter…{RESET}")
+        clear(); banner()
+        _bar("OMNIVIEW · SEE EVERYTHING", "starting…", accent="bad")
+        print(f"\n  {C('warn')}WiFi airspace + deauth attribution need sudo — showing BLE + LAN")
+        print(f"  only. For the FULL picture, run AEGIS with sudo.{RESET}")
+        time.sleep(1.2)
+    scr = _OmniviewScreen(state)
+    scr.run()
+    with scr._snap_lock:
+        n = scr._snap["n_atk"] if scr._snap else 0
+    if n:
+        banner()
+        print(f"\n  {C('bad')}{n} deauth source(s) seen this session.{RESET}")
+        ask(f"\n{C('dim')}enter…{RESET}")
 
 
 # ---------------------------------------------------------------------------
@@ -4805,6 +4485,31 @@ class VZCanvas:
             out.append('\033[0m')
         return ''.join(out)
 
+    def frame_diff(s, prev):
+        """Emit only the cells that changed since `prev` (same size). Idle and
+        navigation frames then cost a few dozen bytes instead of a full repaint,
+        which is what makes the deck feel smooth and tear-free. Falls back to a
+        full absolute frame when there is no comparable previous frame."""
+        if prev is None or prev.w != s.w or prev.h != s.h:
+            return s.frame_abs()
+        E = '\033['; out = []; pf = pb = None; cx = cy = -1
+        for j in range(s.h):
+            row = s.ch[j]; frow = s.fg[j]; brow = s.bg[j]
+            prow = prev.ch[j]; pfrow = prev.fg[j]; pbrow = prev.bg[j]
+            for i in range(s.w):
+                if row[i] == prow[i] and frow[i] == pfrow[i] and brow[i] == pbrow[i]:
+                    continue
+                if cy != j or cx != i:          # jump the cursor; SGR state is now unknown
+                    out.append(f'{E}{j+1};{i+1}H'); pf = pb = None
+                f = frow[i]; b = brow[i]
+                if f != pf:
+                    out.append(f'{E}38;2;{_vz_ci(f[0])};{_vz_ci(f[1])};{_vz_ci(f[2])}m'); pf = f
+                if b != pb:
+                    out.append(f'{E}48;2;{_vz_ci(b[0])};{_vz_ci(b[1])};{_vz_ci(b[2])}m'); pb = b
+                out.append(row[i]); cx = i + 1; cy = j   # writing the glyph advanced the cursor
+        out.append('\033[0m')
+        return ''.join(out)
+
 
 def _vz_term_enter():
     # alt screen + hide cursor + disable auto-wrap + clear
@@ -4918,6 +4623,56 @@ def _vz_snapshot(state):
     return dict(grade=sc.get("grade", "?"), h=sc.get("highs", 0), m=sc.get("meds", 0),
                 l=sc.get("lows", 0), meters=meters, wan=len(wan), cleart=cleart, c2=c2,
                 topc=topc, lan=lan[:8], feed=feedrows, blips=blips)
+
+
+def _vz_loading_snapshot():
+    """Safe placeholder shown instantly on launch, before the first real
+    snapshot lands. Every field the widgets read is present and empty/unknown,
+    so nothing renders as a fake result while data is still being collected."""
+    return dict(grade="…", h=0, m=0, l=0, meters=[], wan=0, cleart=0, c2=0,
+                topc=[], lan=[], feed=[], blips=[])
+
+
+class _BgWorker(threading.Thread):
+    """Runs `collector(state)` on a daemon thread every `interval` seconds and
+    hands the UI the last good result via latest(). This is how EVERY live
+    AEGIS screen keeps drawing at full frame rate while slow probes
+    (bluetoothctl, ip neigh, audits, captures) run off the UI thread — a refresh
+    that takes seconds costs zero jank. Never fakes: latest() is None until the
+    first real result lands, and callers show an honest 'loading' placeholder."""
+
+    def __init__(s, collector, state, interval=2.0):
+        super().__init__(daemon=True)
+        s.collector = collector
+        s.state = state
+        s.interval = interval
+        s._stop = threading.Event()
+        s._lock = threading.Lock()
+        s._data = None
+
+    def run(s):
+        while not s._stop.is_set():
+            try:
+                d = s.collector(s.state)
+                with s._lock:
+                    s._data = d
+            except Exception as e:
+                _dbg(f"bgworker {getattr(s.collector, '__name__', '?')}: {e}")
+            s._stop.wait(s.interval)        # wakes immediately on stop()
+
+    def latest(s):
+        with s._lock:
+            return s._data
+
+    def stop(s):
+        s._stop.set()
+
+
+class _VZSnapshotThread(_BgWorker):
+    """Home/visual-console snapshot worker — _BgWorker bound to _vz_snapshot."""
+
+    def __init__(s, state, interval=3.0):
+        super().__init__(_vz_snapshot, state, interval)
 
 
 def _vz_radar_blips(state):
@@ -5169,19 +4924,1799 @@ def _vz_draw_picker(cv, P, di, pi, open_):
 
 
 def _vz_readkey(timeout):
+    """Read one key. An escape sequence (arrows, including the modified/longer
+    forms like ESC[1;5A and the SS3 ESC O-arrows) is consumed WHOLE, up to its
+    final byte, so no stray bytes spill into the next frame and leave the cursor
+    jumping. Returns a token, a single printable char, or None on timeout."""
     import select as _s
     r, _, _ = _s.select([sys.stdin], [], [], timeout)
     if not r:
         return None
     ch = sys.stdin.read(1)
     if ch == '\x1b':
-        seq = sys.stdin.read(2) if _s.select([sys.stdin], [], [], 0.001)[0] else ''
-        return {'[A': 'UP', '[B': 'DOWN', '[C': 'RIGHT', '[D': 'LEFT'}.get(seq, 'ESC')
+        seq = ''
+        while _s.select([sys.stdin], [], [], 0.0008)[0]:
+            c = sys.stdin.read(1)
+            seq += c
+            # stop on the sequence's final byte, but never on the leading
+            # introducer itself (ESC O A / ESC [ A both have an alpha final)
+            if (len(seq) >= 2 and (c.isalpha() or c == '~')) or len(seq) >= 8:
+                break
+        if seq[:1] in ('[', 'O'):
+            fin = seq[-1:]
+            amap = {'A': 'UP', 'B': 'DOWN', 'C': 'RIGHT', 'D': 'LEFT',
+                    'H': 'HOME', 'F': 'END', 'Z': 'BTAB'}
+            if fin in amap:
+                return amap[fin]
+            tmap = {'1': 'HOME', '7': 'HOME', '4': 'END', '8': 'END',
+                    '5': 'PGUP', '6': 'PGDN'}      # ESC[5~ etc.
+            if fin == '~' and seq[1:-1] in tmap:
+                return tmap[seq[1:-1]]
+        return 'ESC'
     if ch in ('\r', '\n'):
         return 'ENTER'
     if ch == ' ':
         return 'SPACE'
+    if ch == '\t':
+        return 'TAB'
     return ch
+
+
+def active_palette(state):
+    """The one truecolor palette every screen draws with, taken from settings so
+    the whole panel matches the home console. Returns (name, palette dict)."""
+    name = (state or {}).get("settings", {}).get("vz_palette")
+    if name not in VZ_PAL:
+        name = VZ_PALETTES[0]
+    return name, VZ_PAL[name]
+
+
+class Screen:
+    """Reusable flicker-free console loop shared by every live AEGIS screen.
+
+    Subclass and override draw()/on_key(); set `collect` to a fn(state)->data to
+    run data gathering off the UI thread. The engine handles raw-mode enter/exit,
+    diff rendering (no clear()-and-reprint flicker), resize repaint, a help
+    overlay, pause, refresh-now, and a uniform quit — so q/Esc works everywhere
+    and screens stop reimplementing the loop. Honest by construction: data() is
+    None until the first real result, never a fabricated value.
+
+    Headless-testable: pass keys=<iterable of tokens> and max_frames=<n> (and
+    headless=True) to drive it deterministically without a terminal.
+    """
+    name = "SCREEN"
+    title = ""
+    help_lines = ()          # extra lines for the ? overlay
+    collect = None           # fn(state)->data, run on a _BgWorker
+    interval = 2.0
+    cap_w, cap_h = 240, 64
+    fps_idle = 0.07
+    allow_pause = True
+
+    def __init__(self, state, keys=None, max_frames=None, headless=False):
+        self.state = state
+        self._prev = None
+        self._full = True
+        self._help = False
+        self._paused = False
+        self._t = 0.0
+        self._worker = None
+        self._keys = iter(keys) if keys is not None else None
+        self._max_frames = max_frames
+        self.headless = headless
+
+    # ---- override in subclasses ----
+    def draw(self, cv, P, data):
+        """Paint one frame onto `cv`. `data` is the latest collect() result."""
+        cv.text(2, 2, f"{self.name}: override draw()", P["txt"])
+
+    def on_key(self, k):
+        """Handle a key not already consumed by the engine. Return 'quit' to
+        exit, any truthy value if it changed state, else None."""
+        return None
+
+    # ---- engine ----
+    def data(self):
+        return self._worker.latest() if self._worker is not None else None
+
+    def _next_key(self):
+        if self._keys is not None:
+            return next(self._keys, 'q')     # exhausted → quit cleanly
+        return _vz_readkey(self.fps_idle)
+
+    def _draw_help(self, cv, P):
+        lines = ["q / Esc   close screen", "?         toggle this help"]
+        if self.allow_pause:
+            lines.append("p         pause / resume")
+        lines.append("r         refresh now")
+        lines += list(self.help_lines)
+        w = max(len(x) for x in lines) + 4
+        h = len(lines) + 2
+        x = max(0, (cv.w - w) // 2)
+        y = max(0, (cv.h - h) // 2)
+        cv.panel(x, y, w, h, P["pan"], P["acc"], f"{self.name} · HELP")
+        for i, ln in enumerate(lines):
+            cv.text(x + 2, y + 1 + i, ln, P["txt"], P["pan"])
+
+    def run(self):
+        use_term = _TTY and not self.headless
+        if not use_term and self._keys is None:
+            return                            # nothing to drive and no terminal
+        import termios, tty
+        fd = sys.stdin.fileno()
+        oldt = termios.tcgetattr(fd) if use_term else None
+        if self.collect is not None:
+            self._worker = _BgWorker(self.collect, self.state, self.interval)
+            self._worker.start()
+        try:
+            self.on_start()                   # subclasses may spawn a capture thread
+        except Exception as e:
+            _dbg(f"{self.name}.on_start: {e}")
+        if use_term:
+            _vz_term_enter()
+        lastsize = None
+        frames = 0
+        try:
+            if use_term:
+                tty.setraw(fd)
+            while True:
+                cols, rws = shutil.get_terminal_size((120, 40))
+                W = min(cols, self.cap_w); H = min(rws, self.cap_h)
+                if (W, H) != lastsize:        # resize → full repaint, no stale cells
+                    self._full = True; lastsize = (W, H)
+                _pn, P = active_palette(self.state)
+                cv = VZCanvas(W, H); cv.vgrad(P["bt"], P["bb"])
+                try:
+                    self.draw(cv, P, self.data())
+                except Exception as e:
+                    _dbg(f"{self.name}.draw: {e}")
+                if self._help:
+                    self._draw_help(cv, P)
+                out = cv.frame_abs() if self._full else cv.frame_diff(self._prev)
+                if use_term:
+                    sys.stdout.write(out); sys.stdout.flush()
+                self._prev = cv; self._full = False
+                self._t += 0.16
+                frames += 1
+                if self._max_frames is not None and frames >= self._max_frames:
+                    break
+                k = self._next_key()
+                if k is None:
+                    continue
+                if self._help:                # any key closes help
+                    self._help = False; self._full = True
+                    continue
+                if k in ('q', 'ESC', '\x03'):
+                    break
+                if k == '?':
+                    self._help = True; self._full = True; continue
+                if self.allow_pause and k in ('p', 'P'):
+                    self._paused = not self._paused; self._full = True; continue
+                if k in ('r', 'R'):
+                    self._full = True; continue
+                if self.on_key(k) == 'quit':
+                    break
+        except KeyboardInterrupt:
+            pass
+        except Exception as e:
+            _dbg(f"{self.name}.run: {e}")
+        finally:
+            if self._worker is not None:
+                self._worker.stop()
+            try:
+                self.on_stop()                # subclasses tear down capture here
+            except Exception as e:
+                _dbg(f"{self.name}.on_stop: {e}")
+            if use_term:
+                termios.tcsetattr(fd, termios.TCSADRAIN, oldt)
+                _vz_term_exit()
+                sys.stdout.write("\033[2J\033[H")
+
+    # lifecycle hooks (optional)
+    def on_start(self):
+        """Called once before the first frame — e.g. spawn a capture thread."""
+        return None
+
+    def on_stop(self):
+        """Called once after the loop ends — e.g. stop capture, free the radio."""
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Screen subclasses (defined after Screen; opened by their do_* wrappers)
+# ---------------------------------------------------------------------------
+class _DashboardScreen(Screen):
+    """Flicker-free live posture dashboard on the shared engine."""
+    name = "LIVE DASHBOARD"
+    interval = 5.0
+    collect = staticmethod(_dashboard_collect)
+    help_lines = ("1   full audit", "c   connection map", "m   threat monitor",
+                  "8   lockdown", "e   GO DARK (panic)")
+
+    def __init__(self, state, **kw):
+        super().__init__(state, **kw)
+        self.jump = None                     # a screen to open after we exit
+
+    def draw(self, cv, P, D):
+        cv.gtext(2, 0, "▚▚ LIVE DASHBOARD", P["acc"], P["ok"])
+        cv.text(21, 0, "auto-refresh · 1 c m 8 e jump · ? help · q quit", P["dim"])
+        if D is None:
+            cv.text(2, 3, "collecting live posture…", P["dim"]); return
+        tag = {"ok": P["ok"], "warn": P["warn"], "bad": P["bad"], "dim": P["dim"]}
+        g = D["grade"]
+        gc = P["ok"] if g.startswith("A") else P["warn"] if g in ("B", "C") else P["bad"]
+        cv.panel(2, 2, 64, 13, P["pan"], P["acc"], "OPSEC POSTURE")
+        _vz_bigletter(cv, 4, 4, str(g)[0], P["warn"], gc)
+        cv.text(13, 4, f"GRADE {g}", P["txt"])
+        cv.text(13, 5, f"{D['H']} HIGH   {D['M']} MED   {D['L']} LOW", P["bad"])
+        for i in range(10):                  # posture meter
+            cv.cell(13 + i, 6, '█', gc if i >= 10 - D["bars"] else P["ok"], P["pan"])
+        y = 8
+        cv.text(4, y, "MAC", P["dim"]); cv.text(13, y, D["mac"][0], tag[D["mac"][1]])
+        cv.text(30, y, "BT", P["dim"]); cv.text(36, y, D["bt"][0], tag[D["bt"][1]])
+        cv.text(46, y, "🛡 locked" if D["fw"] else "no lockdown",
+                P["ok"] if D["fw"] else P["dim"])
+        y = 10
+        if D["worst"]:
+            sc_ = {"HIGH": P["bad"], "MED": P["warn"]}.get(D["worst"][1], P["txt"])
+            cv.text(4, y, "TOP", P["dim"]); cv.text(13, y, D["worst"][0][:48], sc_)
+        y = 11
+        if D["lan"] is not None:
+            cv.text(4, y, "LAN", P["dim"])
+            cv.text(13, y, f"{D['lan']} known hosts", P["txt"])
+        y = 12
+        cv.text(4, y, "NET", P["dim"])
+        x = 13
+        for i, (txt, t) in enumerate(D["net"]):
+            s = (" · " if i else "") + txt
+            cv.text(x, y, s, tag.get(t, P["txt"])); x += len(s)
+        y = 13
+        if D["attacks"]:
+            cv.text(4, y, "ATK", P["dim"])
+            cv.text(13, y, f"{D['attacks']} logged  (al to review)", P["bad"])
+
+    def on_key(self, k):
+        hot = {"1": do_full_audit, "c": do_connections, "m": do_threat_monitor,
+               "8": do_lockdown, "e": do_go_dark}
+        if k in hot:
+            self.jump = hot[k]; return 'quit'
+        return None
+
+
+class _ConnectionsScreen(Screen):
+    """Flicker-free live map of outbound/LAN connections, worst-first."""
+    name = "CONNECTION MAP"
+    interval = 6.0
+    collect = staticmethod(_connections_collect)
+    help_lines = ("☠  C2 / backdoor port", "⚠  cleartext (snoopable)",
+                  "◆  first-seen since baseline", "m  open threat monitor")
+
+    def __init__(self, state, **kw):
+        super().__init__(state, **kw)
+        self.jump = None
+
+    def draw(self, cv, P, D):
+        cv.gtext(2, 0, "▚▚ CONNECTION MAP", P["acc"], P["ok"])
+        cv.text(22, 0, "who you're talking to · ? help · q quit", P["dim"])
+        if D is None:
+            cv.text(2, 3, "reading live sockets…", P["dim"]); return
+        tag = {"ok": P["ok"], "warn": P["warn"], "bad": P["bad"], "dim": P["dim"]}
+        y = 2
+        cv.text(2, y, f"↗ OUTBOUND / EXTERNAL  ({D['wan']} live WAN)", P["acc"]); y += 1
+        if not D["rows"]:
+            cv.text(4, y, "nothing talking to the internet right now.", P["dim"]); y += 1
+        room = cv.h - 6
+        for r in D["rows"][:max(0, room - y)]:
+            line = f"{r['proc'][:16]:<16} → {r['who']}:{r['port']}"
+            c = P["bad"] if r["sev"] >= 2 else P["warn"] if (r["sev"] == 1 or r["new"]) else P["txt"]
+            cv.text(4, y, line[:cv.w - 30], c)
+            x = 4 + min(len(line), cv.w - 30) + 1
+            if r["new"]:
+                cv.text(x, y, "◆NEW", P["warn"]); x += 6
+            if r["tag"][0]:
+                cv.text(x, y, r["tag"][0][:max(0, cv.w - x - 2)], tag.get(r["tag"][1], P["dim"]))
+            y += 1
+        if D["lan"] and y < cv.h - 4:
+            y += 1
+            cv.text(2, y, f"⇄ LOCAL NETWORK ({len(D['lan'])})", P["acc"]); y += 1
+            for proc, who, port in D["lan"][:max(0, cv.h - 4 - y)]:
+                cv.text(4, y, f"{proc[:16]:<16} ⇄ {who}:{port}"[:cv.w - 4], P["txt"]); y += 1
+        hb = cv.h - 2
+        tail = f"{D['wan']} external · {len(D['lan'])} LAN · {D['loop']} local"
+        if D["cleartext"]:
+            tail = f"⚠ {D['cleartext']} CLEARTEXT · " + tail
+        cv.text(2, hb, tail[:cv.w - 4], P["bad"] if (D["cleartext"] or D["susp"]) else P["dim"])
+        cv.text(2, hb + 1, "☠ C2/backdoor · ⚠ cleartext · ◆ new since baseline", P["dim"])
+
+    def on_key(self, k):
+        if k in ('m', 'M'):
+            self.jump = do_threat_monitor; return 'quit'
+        return None
+
+
+class _ThreatMonitorScreen(Screen):
+    """Live over-the-air deauth/disassoc detector on the engine. A capture
+    thread owns tshark + the channel hopper and accumulates real frames; the UI
+    renders worst-first flows. FROM is the claimed address and may be spoofed."""
+    name = "THREAT MONITOR"
+    help_lines = ("live deauth / disassoc capture", "FROM may be spoofed",
+                  "q  stop & show summary")
+
+    def __init__(self, state, mon, iface, pin, **kw):
+        super().__init__(state, **kw)
+        self.mon, self.iface, self.pin = mon, iface, pin
+        self._lock = threading.Lock()
+        self._stopcap = threading.Event()
+        self._hop = threading.Event()
+        self._proc = None
+        self._started = time.monotonic()
+        self._flows = {}          # (src,dst,bssid) -> dict(n,kinds,src,dst,bssid)
+        self._src_totals = {}
+        self._beacons = 0
+        self._total = 0
+        self._err = ""
+        self._cap = threading.Thread(target=self._capture, daemon=True)
+
+    def on_start(self):
+        self._cap.start()
+
+    def on_stop(self):
+        self._stopcap.set(); self._hop.set()
+        p = self._proc
+        if p and p.poll() is None:
+            p.terminate()
+            try:
+                p.wait(timeout=3)
+            except Exception:
+                try:
+                    p.kill()
+                except Exception:
+                    pass
+        _stop_monitor(self.iface)
+
+    def _capture(self):
+        import select as _sel
+        mon = self.mon
+        if self.pin:
+            rc, _, tune = run(["iw", "dev", mon, "set", "channel", str(self.pin)], timeout=5)
+            actual = _iface_channel(mon)
+            if rc != 0 or (actual is not None and actual != self.pin):
+                with self._lock:
+                    self._err = (f"could not tune {mon} to channel {self.pin}: "
+                                 f"{tune.strip() or ('adapter reported channel ' + str(actual or '?'))}")
+                return
+        else:
+            def hopper():
+                i = 0
+                while not self._hop.is_set():
+                    run(["iw", "dev", mon, "set", "channel",
+                         str(CHANNELS_24[i % len(CHANNELS_24)])], timeout=3)
+                    i += 1; self._hop.wait(0.5)
+            threading.Thread(target=hopper, daemon=True).start()
+        try:
+            proc = subprocess.Popen(
+                ["tshark", "-n", "-l", "-i", mon,
+                 "-Y", "wlan.fc.type_subtype==0x0c || wlan.fc.type_subtype==0x0a || "
+                       "wlan.fc.type_subtype==0x08",
+                 "-T", "fields", "-e", "wlan.sa", "-e", "wlan.da", "-e", "wlan.bssid",
+                 "-e", "wlan.fc.type_subtype"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+        except Exception as e:
+            with self._lock:
+                self._err = f"tshark failed to start: {e}"
+            return
+        self._proc = proc
+        buf = b""
+        notified = set()
+        while not self._stopcap.is_set():
+            readable, _, _ = _sel.select([proc.stdout], [], [], 1)
+            if readable:
+                chunk = os.read(proc.stdout.fileno(), 65536)
+                buf += chunk
+                lines = buf.split(b"\n"); buf = lines.pop()
+                for rl in lines:
+                    row = _parse_deauth_row(rl.decode("utf-8", "replace"))
+                    if not row:
+                        continue
+                    source, dest, bssid, kind = row
+                    if kind == "beacon":
+                        with self._lock:
+                            self._beacons += 1
+                        continue
+                    key = (source, dest, bssid)
+                    with self._lock:
+                        it = self._flows.setdefault(
+                            key, {"n": 0, "kinds": set(), "src": source, "dst": dest, "bssid": bssid})
+                        it["n"] += 1; it["kinds"].add(kind)
+                        self._total += 1
+                        self._src_totals[source] = self._src_totals.get(source, 0) + 1
+                        new = source not in notified
+                    if new:
+                        notified.add(source)
+                        notify(self.state, "⚠ AEGIS: deauth activity detected",
+                               f"{source} → {dest} on {bssid or 'unknown AP'}", urgent=True)
+            if proc.poll() is not None:
+                err = (proc.stderr.read() if proc.stderr else b"").decode("utf-8", "replace").strip()
+                with self._lock:
+                    self._err = err or f"tshark exited {proc.returncode}"
+                break
+
+    def data(self):
+        with self._lock:
+            flows = sorted(self._flows.values(), key=lambda it: -it["n"])[:12]
+            flows = [dict(n=it["n"], kinds="/".join(sorted(it["kinds"])),
+                          src=it["src"], dst=it["dst"], bssid=it["bssid"]) for it in flows]
+            return dict(flows=flows, total=self._total, sources=len(self._src_totals),
+                        beacons=self._beacons, err=self._err,
+                        elapsed=time.monotonic() - self._started, nflows=len(self._flows))
+
+    def draw(self, cv, P, D):
+        mode = f"pinned ch {self.pin}" if self.pin else "hopping 1–11"
+        cv.gtext(2, 0, "▚▚ THREAT MONITOR", P["acc"], P["bad"])
+        cv.text(22, 0, f"{self.mon} · {mode} · live · ? help · q stop", P["dim"])
+        el = int(D["elapsed"]) if D else 0
+        tot = D["total"] if D else 0
+        src = D["sources"] if D else 0
+        bea = D["beacons"] if D else 0
+        cv.text(2, 2, f"listening {el}s    frames {tot}    sources {src}    "
+                      f"beacons {bea}" + ("   PAUSED" if self._paused else ""), P["txt"])
+        if D and D["err"]:
+            cv.panel(2, 4, cv.w - 4, 4, P["pan"], P["bad"], "CAPTURE ERROR")
+            cv.text(4, 6, D["err"][:cv.w - 8], P["warn"])
+            cv.text(4, 7, "no verdict is possible until capture succeeds.", P["dim"])
+            return
+        cv.panel(2, 4, cv.w - 4, cv.h - 7, P["pan"], P["bad"],
+                 "DEAUTH / DISASSOC FLOWS · FROM may be spoofed")
+        y = 6
+        if not D or not D["flows"]:
+            msg = ("listening — 0 deauth/disassoc so far." if (D and D["beacons"])
+                   else "listening — no frames yet (check monitor mode, range, channel).")
+            cv.text(4, y, msg, P["dim"]); return
+        for f in D["flows"]:
+            if y >= cv.h - 3:
+                break
+            spoof = is_randomized_mac(f["src"])
+            ven = "LAA / MAYBE SPOOFED" if spoof else (oui_vendor(f["src"]) or "?")
+            vic = f["dst"]
+            if not f["dst"].startswith("broadcast"):
+                vv = oui_vendor(f["dst"])
+                vic = f["dst"] + (f" [{vv}]" if vv else "")
+            cv.text(4, y, f"{f['n']:>5}×  {f['kinds']:<14}", P["bad"])
+            cv.text(26, y, f"{f['src']} [{ven}]"[:cv.w - 28], P["warn"]); y += 1
+            line = f"          → {vic}"
+            if f["bssid"]:
+                line += f"   AP {f['bssid']}" + (" (source=AP)" if f["src"].lower() == f["bssid"].lower() else "")
+            cv.text(4, y, line[:cv.w - 6], P["dim"]); y += 1
+
+
+class _DeauthWatchScreen(Screen):
+    """Bounded live deauth/disassoc test on the engine. Same capture core as the
+    threat monitor, but time-boxed with a live countdown and per-attacker
+    attribution (count, rate, victims, AP), so you watch a flood build in real
+    time and get an honest radio-sanity verdict when the window ends. FROM is the
+    claimed source address and may be spoofed; `+` extends, `q` stops early."""
+    name = "DEAUTH DETECTOR"
+    help_lines = ("time-boxed live deauth/disassoc capture",
+                  "FROM may be spoofed (vendor + pattern are real)",
+                  "+   add another window",
+                  "q   stop early & show verdict")
+    allow_pause = False                       # a countdown you can pause isn't honest
+
+    def __init__(self, state, mon, iface, pin, secs, **kw):
+        super().__init__(state, **kw)
+        self.mon, self.iface, self.pin = mon, iface, pin
+        self.secs = max(5, int(secs))
+        self._lock = threading.Lock()
+        self._stopcap = threading.Event()
+        self._hop = threading.Event()
+        self._proc = None
+        self._started = time.monotonic()
+        self._attackers = {}       # src -> dict(n, kinds set, targets set, bssids set)
+        self._beacons = 0
+        self._total = 0
+        self._err = ""
+        self._notified = False
+        self._cap = threading.Thread(target=self._capture, daemon=True)
+
+    def on_start(self):
+        self._cap.start()
+
+    def on_stop(self):
+        self._stopcap.set(); self._hop.set()
+        p = self._proc
+        if p and p.poll() is None:
+            p.terminate()
+            try:
+                p.wait(timeout=3)
+            except Exception:
+                try:
+                    p.kill()
+                except Exception:
+                    pass
+        _stop_monitor(self.iface)
+
+    def _flood(self):
+        top = max((a["n"] for a in self._attackers.values()), default=0)
+        return self._total > 50 or top > 20
+
+    def _capture(self):
+        import select as _sel
+        mon = self.mon
+        if self.pin:
+            rc, _, tune = run(["iw", "dev", mon, "set", "channel", str(self.pin)], timeout=5)
+            actual = _iface_channel(mon)
+            if rc != 0 or (actual is not None and actual != self.pin):
+                with self._lock:
+                    self._err = (f"could not tune {mon} to channel {self.pin}: "
+                                 f"{tune.strip() or ('adapter reported channel ' + str(actual or '?'))}")
+                return
+        else:
+            def hopper():
+                i = 0
+                while not self._hop.is_set():
+                    run(["iw", "dev", mon, "set", "channel",
+                         str(CHANNELS_24[i % len(CHANNELS_24)])], timeout=3)
+                    i += 1; self._hop.wait(0.5)
+            threading.Thread(target=hopper, daemon=True).start()
+        try:
+            proc = subprocess.Popen(
+                ["tshark", "-n", "-l", "-i", mon,
+                 "-Y", "wlan.fc.type_subtype==0x0c || wlan.fc.type_subtype==0x0a || "
+                       "wlan.fc.type_subtype==0x08",
+                 "-T", "fields", "-e", "wlan.sa", "-e", "wlan.da", "-e", "wlan.bssid",
+                 "-e", "wlan.fc.type_subtype"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+        except Exception as e:
+            with self._lock:
+                self._err = f"tshark failed to start: {e}"
+            return
+        self._proc = proc
+        buf = b""
+        while not self._stopcap.is_set():
+            readable, _, _ = _sel.select([proc.stdout], [], [], 1)
+            if readable:
+                chunk = os.read(proc.stdout.fileno(), 65536)
+                buf += chunk
+                lines = buf.split(b"\n"); buf = lines.pop()
+                fire = False
+                for rl in lines:
+                    row = _parse_deauth_row(rl.decode("utf-8", "replace"))
+                    if not row:
+                        continue
+                    source, dest, bssid, kind = row
+                    if kind == "beacon":
+                        with self._lock:
+                            self._beacons += 1
+                        continue
+                    with self._lock:
+                        a = self._attackers.setdefault(
+                            source, dict(n=0, kinds=set(), targets=set(), bssids=set()))
+                        a["n"] += 1; a["kinds"].add(kind)
+                        a["targets"].add(dest)
+                        if bssid:
+                            a["bssids"].add(bssid)
+                        self._total += 1
+                        if self._flood() and not self._notified:
+                            self._notified = True; fire = True
+                            top = max(self._attackers.items(), key=lambda x: x[1]["n"])[0]
+                if fire:
+                    notify(self.state, "⚠ AEGIS: deauth attack!",
+                           f"{self._total} frames — top source {top}", urgent=True)
+            if proc.poll() is not None:
+                err = (proc.stderr.read() if proc.stderr else b"").decode("utf-8", "replace").strip()
+                with self._lock:
+                    self._err = err or f"tshark exited {proc.returncode}"
+                break
+
+    def _next_key(self):                      # auto-close when the window elapses
+        if (time.monotonic() - self._started) >= self.secs:
+            return 'q'
+        return super()._next_key()
+
+    def on_key(self, k):
+        if k in ('+', '='):                   # extend the listening window
+            self.secs += max(5, self.state["settings"].get("wifi_watch_secs", 25))
+            return True
+        return None
+
+    def data(self):
+        with self._lock:
+            worst = sorted(self._attackers.items(), key=lambda x: -x[1]["n"])
+            el = max(0.001, time.monotonic() - self._started)
+            out = []
+            for src, a in worst:
+                tgt = ", ".join(list(a["targets"])[:2]) or "everyone (broadcast)"
+                out.append(dict(
+                    src=src, n=a["n"], rate=round(a["n"] / el, 1),
+                    kinds="/".join(sorted(a["kinds"])),
+                    vendor=("SPOOFED" if is_randomized_mac(src) else (oui_vendor(src) or "?")),
+                    tgt=tgt, bssid=(next(iter(a["bssids"]), "") if a["bssids"] else "")))
+            return dict(attackers=out, total=self._total, beacons=self._beacons,
+                        err=self._err, elapsed=el, flood=self._flood())
+
+    def draw(self, cv, P, D):
+        mode = f"pinned ch {self.pin}" if self.pin else "hopping 1–11"
+        flood = bool(D and D["flood"])
+        accent = P["bad"] if flood else P["acc"]
+        cv.gtext(2, 0, "▚▚ DEAUTH DETECTOR", accent, P["bad"])
+        cv.text(23, 0, f"{self.mon} · {mode} · + extend · ? help · q stop", P["dim"])
+        el = D["elapsed"] if D else 0.0
+        left = max(0, self.secs - int(el))
+        tot = D["total"] if D else 0
+        src = len(D["attackers"]) if D else 0
+        bea = D["beacons"] if D else 0
+        # live countdown bar
+        span = max(1, self.secs)
+        filled = min(span, int(el))
+        barw = min(cv.w - 22, 48)
+        cv.text(2, 2, f"⏳ {left:>3}s left", P["txt"])
+        for i in range(barw):
+            on = i < int(barw * filled / span)
+            cv.cell(16 + i, 2, '━' if on else '·', accent if on else P["dim"], P["bt"])
+        # radio-sanity LED + counters
+        led = P["ok"] if bea > 0 else P["warn"]
+        cv.text(2, 3, "◉", led)
+        cv.text(4, 3, (f"radio OK · {bea} beacons heard" if bea > 0
+                       else "radio: no beacons yet — capture unproven"), led)
+        cv.text(2, 4, f"frames {tot}    sources {src}", P["txt"])
+        if flood:
+            cv.text(30, 4, "⚠ UNDER ATTACK — deauth flood", P["bad"])
+        if D and D["err"]:
+            cv.panel(2, 6, cv.w - 4, 4, P["pan"], P["bad"], "CAPTURE ERROR")
+            cv.text(4, 8, D["err"][:cv.w - 8], P["warn"])
+            cv.text(4, 9, "no verdict is possible until capture succeeds.", P["dim"])
+            return
+        cv.panel(2, 6, cv.w - 4, cv.h - 9, P["pan"], accent,
+                 "ATTACKER ATTRIBUTION · worst first · FROM may be spoofed")
+        y = 8
+        if not D or not D["attackers"]:
+            msg = ("listening — 0 deauth/disassoc so far." if bea > 0
+                   else "listening — no frames yet (check monitor mode, range, channel).")
+            cv.text(4, y, msg, P["dim"]); return
+        for a in D["attackers"]:
+            if y >= cv.h - 4:
+                break
+            cv.text(4, y, f"{a['n']:>5}× ", P["bad"])
+            cv.text(11, y, f"{a['rate']:>5}/s", P["warn"])
+            cv.text(18, y, f"{a['kinds']:<14}", P["dim"])
+            cv.text(33, y, f"{a['src']} [{a['vendor']}]"[:cv.w - 35], P["warn"]); y += 1
+            line = f"          ━▶ {a['tgt']}"
+            if a["bssid"]:
+                line += f"   AP {a['bssid']}"
+            cv.text(4, y, line[:cv.w - 6], P["dim"]); y += 1
+
+
+class _EapolWatchScreen(Screen):
+    """Live handshake-harvest detector on the engine. Streams EAPOL (4-way
+    handshake) + deauth + beacon frames, counts them per AP, and raises a
+    correlated 'capture likely' verdict when an EAPOL burst rides on deauths.
+    Time-boxed with a live countdown; `+` extends, `q` stops early."""
+    name = "HANDSHAKE WATCH"
+    help_lines = ("live EAPOL (4-way handshake) + deauth capture",
+                  "a burst right after deauths = capture-to-crack",
+                  "+   add another window",
+                  "q   stop early & show verdict")
+    allow_pause = False
+
+    def __init__(self, state, mon, iface, secs, **kw):
+        super().__init__(state, **kw)
+        self.mon, self.iface = mon, iface
+        self.secs = max(5, int(secs))
+        self._lock = threading.Lock()
+        self._stopcap = threading.Event()
+        self._hop = threading.Event()
+        self._proc = None
+        self._started = time.monotonic()
+        self._eapol = 0
+        self._deauth = 0
+        self._beacons = 0
+        self._aps = {}             # bssid -> dict(eapol, deauth)
+        self._err = ""
+        self._notified = False
+        self._cap = threading.Thread(target=self._capture, daemon=True)
+
+    def on_start(self):
+        self._cap.start()
+
+    def on_stop(self):
+        self._stopcap.set(); self._hop.set()
+        p = self._proc
+        if p and p.poll() is None:
+            p.terminate()
+            try:
+                p.wait(timeout=3)
+            except Exception:
+                try:
+                    p.kill()
+                except Exception:
+                    pass
+        _stop_monitor(self.iface)
+
+    def _hot(self):
+        return self._eapol >= 8 or (self._eapol >= 4 and self._deauth >= 4)
+
+    def _capture(self):
+        import select as _sel
+        mon = self.mon
+
+        def hopper():
+            i = 0
+            while not self._hop.is_set():
+                run(["iw", "dev", mon, "set", "channel",
+                     str(CHANNELS_24[i % len(CHANNELS_24)])], timeout=3)
+                i += 1; self._hop.wait(0.5)
+        threading.Thread(target=hopper, daemon=True).start()
+        try:
+            proc = subprocess.Popen(
+                ["tshark", "-n", "-l", "-i", mon,
+                 "-Y", "eapol || wlan.fc.type_subtype==0x0c || wlan.fc.type_subtype==0x08",
+                 "-T", "fields", "-e", "wlan.fc.type_subtype", "-e", "eapol.type",
+                 "-e", "wlan.sa", "-e", "wlan.da", "-e", "wlan.bssid"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+        except Exception as e:
+            with self._lock:
+                self._err = f"tshark failed to start: {e}"
+            return
+        self._proc = proc
+        buf = b""
+        while not self._stopcap.is_set():
+            readable, _, _ = _sel.select([proc.stdout], [], [], 1)
+            if readable:
+                chunk = os.read(proc.stdout.fileno(), 65536)
+                buf += chunk
+                lines = buf.split(b"\n"); buf = lines.pop()
+                fire = e_ = d_ = 0
+                for rl in lines:
+                    parts = (rl.decode("utf-8", "replace").rstrip("\n").split("\t")
+                             + ["", "", "", "", ""])[:5]
+                    sub, etype, sa, da, bssid = (p.strip() for p in parts)
+                    ap_key = bssid or sa or da
+                    with self._lock:
+                        if etype:                         # an EAPOL key frame
+                            self._eapol += 1
+                            self._aps.setdefault(ap_key, dict(eapol=0, deauth=0))["eapol"] += 1
+                        else:
+                            h = sub.lower().replace("0x", "").lstrip("0") or "0"
+                            if h == "8":                  # beacon → radio sanity
+                                self._beacons += 1
+                                continue
+                            if h == "c":                  # deauth
+                                self._deauth += 1
+                                self._aps.setdefault(ap_key, dict(eapol=0, deauth=0))["deauth"] += 1
+                        if self._hot() and not self._notified:
+                            self._notified = True
+                            fire, e_, d_ = 1, self._eapol, self._deauth
+                if fire:
+                    notify(self.state, "⚠ AEGIS: handshake capture",
+                           f"{e_} EAPOL + {d_} deauth frames", urgent=True)
+            if proc.poll() is not None:
+                err = (proc.stderr.read() if proc.stderr else b"").decode("utf-8", "replace").strip()
+                with self._lock:
+                    self._err = err or f"tshark exited {proc.returncode}"
+                break
+
+    def _next_key(self):
+        if (time.monotonic() - self._started) >= self.secs:
+            return 'q'
+        return super()._next_key()
+
+    def on_key(self, k):
+        if k in ('+', '='):
+            self.secs += max(5, self.state["settings"].get("wifi_watch_secs", 25))
+            return True
+        return None
+
+    def data(self):
+        with self._lock:
+            aps = sorted(self._aps.items(),
+                         key=lambda x: -(x[1]["eapol"] * 2 + x[1]["deauth"]))
+            out = [dict(bssid=b, eapol=v["eapol"], deauth=v["deauth"])
+                   for b, v in aps if (v["eapol"] or v["deauth"])]
+            return dict(eapol=self._eapol, deauth=self._deauth, beacons=self._beacons,
+                        aps=out, err=self._err, hot=self._hot(),
+                        elapsed=max(0.001, time.monotonic() - self._started))
+
+    def draw(self, cv, P, D):
+        hot = bool(D and D["hot"])
+        accent = P["bad"] if hot else P["acc"]
+        cv.gtext(2, 0, "▚▚ HANDSHAKE WATCH", accent, P["bad"])
+        cv.text(23, 0, f"{self.mon} · hopping 1–11 · + extend · ? help · q stop", P["dim"])
+        el = D["elapsed"] if D else 0.0
+        left = max(0, self.secs - int(el))
+        eap = D["eapol"] if D else 0
+        dea = D["deauth"] if D else 0
+        bea = D["beacons"] if D else 0
+        span = max(1, self.secs)
+        barw = min(cv.w - 22, 48)
+        cv.text(2, 2, f"⏳ {left:>3}s left", P["txt"])
+        for i in range(barw):
+            on = i < int(barw * min(span, int(el)) / span)
+            cv.cell(16 + i, 2, '━' if on else '·', accent if on else P["dim"], P["bt"])
+        led = P["ok"] if bea > 0 else P["warn"]
+        cv.text(2, 3, "◉", led)
+        cv.text(4, 3, (f"radio OK · {bea} beacons heard" if bea > 0
+                       else "radio: no beacons yet — capture unproven"), led)
+        cv.text(2, 4, "EAPOL ", P["dim"]); cv.text(8, 4, f"{eap}", P["warn"])
+        cv.text(16, 4, "deauth ", P["dim"]); cv.text(23, 4, f"{dea}", P["bad"])
+        if hot:
+            cv.text(34, 4, "⚠ HANDSHAKE CAPTURE LIKELY", P["bad"])
+        if D and D["err"]:
+            cv.panel(2, 6, cv.w - 4, 4, P["pan"], P["bad"], "CAPTURE ERROR")
+            cv.text(4, 8, D["err"][:cv.w - 8], P["warn"])
+            cv.text(4, 9, "no verdict is possible until capture succeeds.", P["dim"])
+            return
+        cv.panel(2, 6, cv.w - 4, cv.h - 9, P["pan"], accent,
+                 "PER-AP HANDSHAKE / DEAUTH ACTIVITY · worst first")
+        y = 8
+        if not D or not D["aps"]:
+            msg = ("listening — no EAPOL/deauth yet." if bea > 0
+                   else "listening — no frames yet (check monitor mode, range, channel).")
+            cv.text(4, y, msg, P["dim"]); return
+        for ap in D["aps"]:
+            if y >= cv.h - 4:
+                break
+            ven = oui_vendor(ap["bssid"]) if ap["bssid"] else ""
+            label = ap["bssid"] or "(unknown AP)"
+            cv.text(4, y, f"{ap['eapol']:>4} EAPOL", P["warn"])
+            cv.text(16, y, f"{ap['deauth']:>4} deauth", P["bad"])
+            cv.text(29, y, f"{label}" + (f" [{ven}]" if ven else ""), P["txt"]); y += 1
+
+
+class _BeaconMonitorScreen(Screen):
+    """Live C2-heartbeat detector on the engine. A background sampler polls
+    outbound connections every few seconds and accumulates, per process↔host,
+    the fresh connections opened and the samples they appeared in; the UI shows
+    a live progress bar and the worst-first beacon candidates as they emerge.
+    Honest: a steady beat to a CDN can look similar — the host is yours to judge."""
+    name = "BEACON MONITOR"
+    help_lines = ("C2 heartbeat = one process re-contacting one host on a beat",
+                  "fresh connections across many samples = suspicious",
+                  "☠ = known C2 / backdoor port",
+                  "q   stop early & show verdict")
+    allow_pause = False
+
+    def __init__(self, state, window, sample_every=3, **kw):
+        super().__init__(state, **kw)
+        self.window = int(window)
+        self.sample_every = max(1, int(sample_every))
+        self.samples = max(4, self.window // self.sample_every)
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._seen = {}
+        self._collected = 0
+        self._notified = set()
+        self._started = time.monotonic()
+        self._sampler = threading.Thread(target=self._run_sampler, daemon=True)
+
+    def on_start(self):
+        self._sampler.start()
+
+    def on_stop(self):
+        self._stop.set()
+
+    def _run_sampler(self):
+        for i in range(self.samples):
+            if self._stop.is_set():
+                break
+            try:
+                conns = _parse_connections()
+            except Exception as ex:
+                _dbg(f"beacon sampler: {ex}"); conns = []
+            for c in conns:
+                if c.get("kind") != "wan":
+                    continue
+                try:
+                    nm = resolve_host(ip=c["rip"], lan=False, deep=False)["label"]
+                except Exception:
+                    nm = ""
+                host = nm or c["rip"]
+                key = f"{c['proc']}|{host}"
+                lp = f"{c['lip']}:{c['lport']}"
+                with self._lock:
+                    e = self._seen.setdefault(key, dict(proc=c["proc"], host=host,
+                                                        port=c["rport"], idxs=set(),
+                                                        lports=set(), newports=set()))
+                    e["idxs"].add(i)
+                    if lp not in e["lports"]:
+                        e["newports"].add((i, lp))
+                    e["lports"].add(lp)
+            with self._lock:
+                self._collected = i + 1
+                fires = []
+                for _s, _rc, ticks, _rec, e in _beacon_candidates(self._seen, self._collected):
+                    key = f"{e['proc']}|{e['host']}:{e['port']}"
+                    strong = (ticks >= max(1, self._collected // 2)) or (e["port"] in _SUSP_PORTS)
+                    if strong and key not in self._notified:
+                        self._notified.add(key); fires.append(e)
+            for e in fires:
+                notify(self.state, "AEGIS: possible beacon",
+                       f"{e['proc']} re-connecting to {e['host']}:{e['port']}")
+            self._stop.wait(self.sample_every)
+
+    def _next_key(self):
+        if self._collected >= self.samples:   # whole window sampled → close
+            return 'q'
+        return super()._next_key()
+
+    def data(self):
+        with self._lock:
+            cands = _beacon_candidates(self._seen, self._collected)
+            out = [dict(proc=e["proc"], host=e["host"], port=e["port"],
+                        reconnects=rc, ticks=ticks, recur=rec,
+                        susp=(e["port"] in _SUSP_PORTS))
+                   for _s, rc, ticks, rec, e in cands]
+            return dict(cands=out, collected=self._collected, samples=self.samples,
+                        hosts=len(self._seen), elapsed=time.monotonic() - self._started)
+
+    def draw(self, cv, P, D):
+        cv.gtext(2, 0, "▚▚ BEACON MONITOR", P["acc"], P["bad"])
+        cv.text(23, 0, "C2 heartbeat watch · ? help · q stop", P["dim"])
+        coll = D["collected"] if D else 0
+        samp = D["samples"] if D else self.samples
+        hosts = D["hosts"] if D else 0
+        frac = coll / max(1, samp)
+        cv.text(2, 2, f"sample {coll:>3}/{samp}", P["txt"])
+        barw = min(cv.w - 18, 48)
+        for i in range(barw):
+            on = i < int(barw * frac)
+            cv.cell(16 + i, 2, '█' if on else '░', P["acc"] if on else P["dim"], P["bt"])
+        cv.text(2, 3, f"{hosts} remote host(s) seen · sampling every {self.sample_every}s", P["dim"])
+        cands = D["cands"] if D else []
+        cv.panel(2, 5, cv.w - 4, cv.h - 8, P["pan"], P["bad"],
+                 "POSSIBLE BEACONS · repeated fresh connections to one host")
+        y = 7
+        if coll < 3:
+            cv.text(4, y, "collecting… let it run to judge a beat.", P["dim"]); return
+        if not cands:
+            cv.text(4, y, "no beaconing pattern — nothing re-pinged one host on a beat.", P["ok"])
+            return
+        for c in cands:
+            if y >= cv.h - 3:
+                break
+            col = P["bad"] if c["susp"] else P["warn"]
+            tag = "  ☠ C2 PORT" if c["susp"] else ""
+            cv.text(4, y, f"{c['proc'][:16]:<16} → {c['host']}:{c['port']}{tag}"[:cv.w - 6], col)
+            y += 1
+            cv.text(6, y, f"{c['reconnects']} fresh conn across {c['ticks']}/{coll} samples — "
+                          f"steady re-contact"[:cv.w - 8], P["dim"])
+            y += 1
+
+
+class _BeaconFloodScreen(Screen):
+    """Live fake-AP-swarm detector on the engine. A background sampler streams
+    airodump's CSV once a second and accumulates the unique BSSIDs/SSIDs on the
+    air, tracking the new-AP-per-second rate; the UI shows a live count, a rate
+    sparkline, and a swarm verdict. Time-boxed; `+` extends, `q` stops early."""
+    name = "BEACON-FLOOD DETECTOR"
+    help_lines = ("live unique-AP count on the air",
+                  "a sudden swarm of new SSIDs = beacon flood",
+                  "+   add another window",
+                  "q   stop early & show verdict")
+    allow_pause = False
+    _SPARK = "▁▂▃▄▅▆▇█"
+
+    def __init__(self, state, mon, iface, secs, **kw):
+        super().__init__(state, **kw)
+        self.mon, self.iface = mon, iface
+        self.secs = max(8, int(secs))
+        self.prefix = os.path.join(state["settings"]["workdir"], "aegis_bflood")
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._proc = None
+        self._started = time.monotonic()
+        self._bssids = set()
+        self._essids = set()
+        self._series = []          # (elapsed, cumulative unique AP count)
+        self._rate = 0
+        self._peak = 0
+        self._err = ""
+        self._notified = False
+        self._sampler = threading.Thread(target=self._run_sampler, daemon=True)
+
+    def on_start(self):
+        import glob
+        for f in glob.glob(self.prefix + "*"):
+            try:
+                os.remove(f)
+            except Exception:
+                pass
+        try:
+            self._proc = subprocess.Popen(
+                ["airodump-ng", "--write-interval", "1", "-w", self.prefix,
+                 "--output-format", "csv", self.mon],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception as e:
+            with self._lock:
+                self._err = f"airodump failed to start: {e}"
+            return
+        self._sampler.start()
+
+    def on_stop(self):
+        import glob
+        self._stop.set()
+        if self._proc and self._proc.poll() is None:
+            try:
+                self._proc.terminate()
+            except Exception:
+                pass
+        _stop_monitor(self.iface)
+        for f in glob.glob(self.prefix + "*"):
+            try:
+                os.remove(f)
+            except Exception:
+                pass
+
+    def _flood(self):
+        return len(self._bssids) > 80 or self._peak >= 25
+
+    def _run_sampler(self):
+        last = 0
+        while not self._stop.is_set():
+            try:
+                aps, _clients = _parse_airodump_text(read_text(self.prefix + "-01.csv"))
+            except Exception as e:
+                _dbg(f"beacon-flood sampler: {e}"); aps = []
+            fire = False
+            with self._lock:
+                for a in aps:
+                    b = a.get("bssid")
+                    if b:
+                        self._bssids.add(b)
+                    es = a.get("essid")
+                    if es:
+                        self._essids.add(es)
+                cum = len(self._bssids)
+                self._rate = max(0, cum - last); last = cum
+                if self._rate > self._peak:
+                    self._peak = self._rate
+                self._series.append((int(time.monotonic() - self._started), cum))
+                if self._flood() and not self._notified:
+                    self._notified = True; fire = True; nb = cum
+            if fire:
+                notify(self.state, "⚠ AEGIS: beacon flood", f"{nb} APs on the air")
+            self._stop.wait(1)
+
+    def _next_key(self):
+        if (time.monotonic() - self._started) >= self.secs:
+            return 'q'
+        return super()._next_key()
+
+    def on_key(self, k):
+        if k in ('+', '='):
+            self.secs += max(8, self.state["settings"].get("wifi_watch_secs", 25))
+            return True
+        return None
+
+    def data(self):
+        with self._lock:
+            return dict(bssids=len(self._bssids), essids=len(self._essids),
+                        rate=self._rate, peak=self._peak,
+                        series=[c for _, c in self._series][-64:],
+                        err=self._err, flood=self._flood(),
+                        elapsed=time.monotonic() - self._started)
+
+    def _spark(self, series, width):
+        if not series:
+            return ""
+        s = series[-width:]
+        hi = max(s) or 1
+        return "".join(self._SPARK[min(len(self._SPARK) - 1, int(v / hi * (len(self._SPARK) - 1)))]
+                       for v in s)
+
+    def draw(self, cv, P, D):
+        flood = bool(D and D["flood"])
+        accent = P["bad"] if flood else P["acc"]
+        cv.gtext(2, 0, "▚▚ BEACON-FLOOD DETECTOR", accent, P["bad"])
+        cv.text(29, 0, f"{self.mon} · + extend · ? help · q stop", P["dim"])
+        el = D["elapsed"] if D else 0.0
+        left = max(0, self.secs - int(el))
+        b = D["bssids"] if D else 0
+        e = D["essids"] if D else 0
+        rate = D["rate"] if D else 0
+        peak = D["peak"] if D else 0
+        span = max(1, self.secs)
+        barw = min(cv.w - 22, 48)
+        cv.text(2, 2, f"⏳ {left:>3}s left", P["txt"])
+        for i in range(barw):
+            on = i < int(barw * min(span, int(el)) / span)
+            cv.cell(16 + i, 2, '━' if on else '·', accent if on else P["dim"], P["bt"])
+        if D and D["err"]:
+            cv.panel(2, 4, cv.w - 4, 4, P["pan"], P["bad"], "SCAN ERROR")
+            cv.text(4, 6, D["err"][:cv.w - 8], P["warn"])
+            cv.text(4, 7, "no verdict is possible until airodump can scan.", P["dim"])
+            return
+        # big live AP count
+        cv.panel(2, 4, cv.w - 4, cv.h - 7, P["pan"], accent, "AIRSPACE — UNIQUE APs ON THE AIR")
+        _vz_bigletter(cv, 4, 6, str(b)[0] if b < 10 else "∑", accent, accent)
+        cv.text(14, 6, f"{b} unique APs", accent)
+        cv.text(14, 7, f"{e} distinct SSIDs", P["txt"])
+        cv.text(14, 8, f"+{rate}/s now   peak +{peak}/s", P["warn" if peak >= 25 else "dim"])
+        if flood:
+            cv.text(14, 9, "⚠ BEACON FLOOD / FAKE-AP SWARM", P["bad"])
+        # growth sparkline
+        if D and D["series"]:
+            sp = self._spark(D["series"], min(cv.w - 10, 60))
+            cv.text(4, 11, "growth", P["dim"])
+            cv.text(12, 11, sp, accent)
+        cv.text(4, cv.h - 3, "a steady climb to dozens of SSIDs in seconds = swarm; "
+                             "a handful is normal.", P["dim"])
+
+
+class _KarmaScreen(Screen):
+    """Live karma/MANA evil-twin detector on the engine. Streams probe-response
+    frames and tracks, per source radio, how many distinct SSIDs it answers for;
+    a single radio replying for many names is the karma signature. Time-boxed
+    with a live count and radio-sanity LED; `+` extends, `q` stops early."""
+    name = "KARMA / MANA DETECTOR"
+    help_lines = ("live probe-response capture",
+                  "one radio answering for many SSIDs = karma/MANA",
+                  "+   add another window",
+                  "q   stop early & show verdict")
+    allow_pause = False
+    THRESH = 5
+
+    def __init__(self, state, mon, iface, secs, **kw):
+        super().__init__(state, **kw)
+        self.mon, self.iface = mon, iface
+        self.secs = max(5, int(secs))
+        self._lock = threading.Lock()
+        self._stopcap = threading.Event()
+        self._hop = threading.Event()
+        self._proc = None
+        self._started = time.monotonic()
+        self._radios = {}          # source MAC -> set(ssid)
+        self._beacons = 0
+        self._err = ""
+        self._notified = False
+        self._cap = threading.Thread(target=self._capture, daemon=True)
+
+    def on_start(self):
+        self._cap.start()
+
+    def on_stop(self):
+        self._stopcap.set(); self._hop.set()
+        p = self._proc
+        if p and p.poll() is None:
+            p.terminate()
+            try:
+                p.wait(timeout=3)
+            except Exception:
+                try:
+                    p.kill()
+                except Exception:
+                    pass
+        _stop_monitor(self.iface)
+
+    def _nsusp(self):
+        return sum(1 for ss in self._radios.values() if len(ss) >= self.THRESH)
+
+    def _capture(self):
+        import select as _sel
+        mon = self.mon
+
+        def hopper():
+            i = 0
+            while not self._hop.is_set():
+                run(["iw", "dev", mon, "set", "channel",
+                     str(CHANNELS_24[i % len(CHANNELS_24)])], timeout=3)
+                i += 1; self._hop.wait(0.75)
+        threading.Thread(target=hopper, daemon=True).start()
+        try:
+            proc = subprocess.Popen(
+                ["tshark", "-n", "-l", "-i", mon,
+                 "-Y", "wlan.fc.type_subtype==0x05 || wlan.fc.type_subtype==0x08",
+                 "-T", "fields", "-e", "wlan.fc.type_subtype", "-e", "wlan.sa", "-e", "wlan.ssid"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+        except Exception as e:
+            with self._lock:
+                self._err = f"tshark failed to start: {e}"
+            return
+        self._proc = proc
+        buf = b""
+        while not self._stopcap.is_set():
+            readable, _, _ = _sel.select([proc.stdout], [], [], 1)
+            if readable:
+                chunk = os.read(proc.stdout.fileno(), 65536)
+                buf += chunk
+                lines = buf.split(b"\n"); buf = lines.pop()
+                fire = n = 0
+                for rl in lines:
+                    parts = (rl.decode("utf-8", "replace").rstrip("\n").split("\t") + ["", "", ""])[:3]
+                    sub, sa, ssid = (p.strip() for p in parts)
+                    h = sub.lower().replace("0x", "").lstrip("0") or "0"
+                    if h == "8":                      # beacon → radio sanity only
+                        with self._lock:
+                            self._beacons += 1
+                        continue
+                    if not (sa and ssid):             # probe response needs both
+                        continue
+                    with self._lock:
+                        self._radios.setdefault(sa, set()).add(ssid)
+                        if self._nsusp() and not self._notified:
+                            self._notified = True; fire, n = 1, self._nsusp()
+                if fire:
+                    notify(self.state, "⚠ AEGIS: karma/evil-twin AP",
+                           f"{n} AP(s) impersonating many SSIDs", urgent=True)
+            if proc.poll() is not None:
+                err = (proc.stderr.read() if proc.stderr else b"").decode("utf-8", "replace").strip()
+                with self._lock:
+                    self._err = err or f"tshark exited {proc.returncode}"
+                break
+
+    def _next_key(self):
+        if (time.monotonic() - self._started) >= self.secs:
+            return 'q'
+        return super()._next_key()
+
+    def on_key(self, k):
+        if k in ('+', '='):
+            self.secs += max(5, self.state["settings"].get("wifi_watch_secs", 25))
+            return True
+        return None
+
+    def data(self):
+        with self._lock:
+            radios = sorted(self._radios.items(), key=lambda x: -len(x[1]))
+            out, suspects = [], []
+            for sa, ss in radios:
+                vendor = "SPOOFED" if is_randomized_mac(sa) else (oui_vendor(sa) or "?")
+                item = dict(bssid=sa, count=len(ss), vendor=vendor,
+                            sample=list(ss)[:6], suspect=len(ss) >= self.THRESH)
+                out.append(item)
+                if item["suspect"]:
+                    suspects.append(item)
+            return dict(radios=out, suspects=suspects, beacons=self._beacons,
+                        err=self._err, nradios=len(self._radios),
+                        elapsed=time.monotonic() - self._started)
+
+    def draw(self, cv, P, D):
+        susp = bool(D and D["suspects"])
+        accent = P["bad"] if susp else P["acc"]
+        cv.gtext(2, 0, "▚▚ KARMA / MANA DETECTOR", accent, P["bad"])
+        cv.text(29, 0, f"{self.mon} · hopping · + extend · ? help · q stop", P["dim"])
+        el = D["elapsed"] if D else 0.0
+        left = max(0, self.secs - int(el))
+        nr = D["nradios"] if D else 0
+        bea = D["beacons"] if D else 0
+        span = max(1, self.secs)
+        barw = min(cv.w - 22, 48)
+        cv.text(2, 2, f"⏳ {left:>3}s left", P["txt"])
+        for i in range(barw):
+            on = i < int(barw * min(span, int(el)) / span)
+            cv.cell(16 + i, 2, '━' if on else '·', accent if on else P["dim"], P["bt"])
+        led = P["ok"] if bea > 0 else P["warn"]
+        cv.text(2, 3, "◉", led)
+        cv.text(4, 3, (f"radio OK · {bea} beacons heard" if bea > 0
+                       else "radio: no beacons yet — capture unproven"), led)
+        cv.text(2, 4, f"radios answering probes: {nr}", P["txt"])
+        if susp:
+            cv.text(34, 4, f"⚠ {len(D['suspects'])} KARMA/MANA SUSPECT(S)", P["bad"])
+        if D and D["err"]:
+            cv.panel(2, 6, cv.w - 4, 4, P["pan"], P["bad"], "CAPTURE ERROR")
+            cv.text(4, 8, D["err"][:cv.w - 8], P["warn"])
+            cv.text(4, 9, "no verdict is possible until capture succeeds.", P["dim"])
+            return
+        cv.panel(2, 6, cv.w - 4, cv.h - 9, P["pan"], accent,
+                 f"RADIOS BY SSIDs ANSWERED · worst first · ≥{self.THRESH} = suspect")
+        y = 8
+        if not D or not D["radios"]:
+            msg = ("listening — no probe responses yet." if bea > 0
+                   else "listening — no frames yet (check monitor mode, range, channel).")
+            cv.text(4, y, msg, P["dim"]); return
+        for r in D["radios"]:
+            if y >= cv.h - 4:
+                break
+            col = P["bad"] if r["suspect"] else P["warn"] if r["count"] >= 3 else P["txt"]
+            flag = "⚠ " if r["suspect"] else "  "
+            cv.text(4, y, f"{flag}{r['count']:>3} SSIDs", col)
+            cv.text(18, y, f"{r['bssid']} [{r['vendor']}]"[:cv.w - 20], col); y += 1
+            if r["sample"]:
+                cv.text(8, y, ("→ " + ", ".join(r["sample"]) + ("…" if r["count"] > 6 else ""))[:cv.w - 10],
+                        P["dim"]); y += 1
+
+
+class _LanCaptureScreen(Screen):
+    """Base for live LAN tshark detectors (ARP spoof, rogue DHCP). A capture
+    thread streams one tshark filter and folds each row via _ingest(); the UI
+    renders the subclass's view. Time-boxed; `+` extends, `q` stops early.
+    No monitor mode or channel hopping — these watch the wired/LAN segment."""
+    allow_pause = False
+
+    def __init__(self, state, dev, secs, **kw):
+        super().__init__(state, **kw)
+        self.dev = dev
+        self.secs = max(5, int(secs))
+        self._lock = threading.Lock()
+        self._stopcap = threading.Event()
+        self._proc = None
+        self._started = time.monotonic()
+        self._err = ""
+        self._notified = False
+        self._cap = threading.Thread(target=self._capture, daemon=True)
+
+    def on_start(self):
+        self._cap.start()
+
+    def on_stop(self):
+        self._stopcap.set()
+        p = self._proc
+        if p and p.poll() is None:
+            p.terminate()
+            try:
+                p.wait(timeout=3)
+            except Exception:
+                try:
+                    p.kill()
+                except Exception:
+                    pass
+
+    # subclasses define the capture + folding
+    def _tshark_filter(self):
+        raise NotImplementedError
+
+    def _tshark_fields(self):
+        raise NotImplementedError
+
+    def _ingest(self, cols):
+        return None
+
+    def _capture(self):
+        import select as _sel
+        fields = self._tshark_fields()
+        args = ["tshark", "-n", "-l", "-i", self.dev, "-Y", self._tshark_filter(), "-T", "fields"]
+        for f in fields:
+            args += ["-e", f]
+        try:
+            proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+        except Exception as e:
+            with self._lock:
+                self._err = f"tshark failed to start: {e}"
+            return
+        self._proc = proc
+        nf = len(fields)
+        buf = b""
+        while not self._stopcap.is_set():
+            readable, _, _ = _sel.select([proc.stdout], [], [], 1)
+            if readable:
+                chunk = os.read(proc.stdout.fileno(), 65536)
+                buf += chunk
+                lines = buf.split(b"\n"); buf = lines.pop()
+                for rl in lines:
+                    cols = (rl.decode("utf-8", "replace").rstrip("\n").split("\t") + [""] * nf)[:nf]
+                    self._ingest([c.strip() for c in cols])
+            if proc.poll() is not None:
+                err = (proc.stderr.read() if proc.stderr else b"").decode("utf-8", "replace").strip()
+                with self._lock:
+                    self._err = err or f"tshark exited {proc.returncode}"
+                break
+
+    def _next_key(self):
+        if (time.monotonic() - self._started) >= self.secs:
+            return 'q'
+        return super()._next_key()
+
+    def on_key(self, k):
+        if k in ('+', '='):
+            self.secs += 15
+            return True
+        return None
+
+    def _countdown(self, cv, P, accent, el):
+        left = max(0, self.secs - int(el))
+        span = max(1, self.secs)
+        barw = min(cv.w - 22, 48)
+        cv.text(2, 2, f"⏳ {left:>3}s left", P["txt"])
+        for i in range(barw):
+            on = i < int(barw * min(span, int(el)) / span)
+            cv.cell(16 + i, 2, '━' if on else '·', accent if on else P["dim"], P["bt"])
+
+
+class _ArpWatchScreen(_LanCaptureScreen):
+    """Live ARP-spoof / MITM detector: one IP claimed by multiple MACs."""
+    name = "ARP-SPOOF / MITM DETECTOR"
+    help_lines = ("live ARP-reply capture",
+                  "one IP, many MACs = spoofing / MITM",
+                  "+   add another window", "q   stop early & show verdict")
+
+    def __init__(self, state, dev, secs, gw, **kw):
+        super().__init__(state, dev, secs, **kw)
+        self.gw = gw
+        self._ip2mac = {}
+
+    def _tshark_filter(self):
+        return "arp.opcode==2"
+
+    def _tshark_fields(self):
+        return ("arp.src.proto_ipv4", "arp.src.hw_mac")
+
+    def _ingest(self, cols):
+        ip, mac = cols
+        if not (ip and mac):
+            return
+        fire = False
+        with self._lock:
+            s = self._ip2mac.setdefault(ip, set()); s.add(mac)
+            if len(s) > 1 and not self._notified:
+                self._notified = True; fire = True
+        if fire:
+            notify(self.state, "⚠ AEGIS: ARP conflict",
+                   f"{ip} claimed by multiple MACs" + (" — your gateway!" if ip == self.gw else ""),
+                   urgent=True)
+
+    def data(self):
+        with self._lock:
+            rows = sorted(self._ip2mac.items(), key=lambda x: (-(len(x[1]) > 1), -len(x[1])))
+            out = [dict(ip=ip, macs=sorted(macs), conflict=len(macs) > 1, gw=(ip == self.gw))
+                   for ip, macs in rows]
+            return dict(rows=out, conflicts=[r for r in out if r["conflict"]],
+                        hosts=len(self._ip2mac), err=self._err,
+                        elapsed=time.monotonic() - self._started)
+
+    def draw(self, cv, P, D):
+        conf = bool(D and D["conflicts"])
+        accent = P["bad"] if conf else P["acc"]
+        cv.gtext(2, 0, "▚▚ ARP-SPOOF / MITM", accent, P["bad"])
+        cv.text(25, 0, f"{self.dev} · + extend · ? help · q stop", P["dim"])
+        el = D["elapsed"] if D else 0.0
+        self._countdown(cv, P, accent, el)
+        cv.text(2, 3, f"{D['hosts'] if D else 0} host(s) seen on the segment", P["txt"])
+        if conf:
+            cv.text(36, 3, f"⚠ {len(D['conflicts'])} ARP CONFLICT(S)", P["bad"])
+        if D and D["err"]:
+            cv.panel(2, 5, cv.w - 4, 4, P["pan"], P["bad"], "CAPTURE ERROR")
+            cv.text(4, 7, D["err"][:cv.w - 8], P["warn"]); return
+        cv.panel(2, 5, cv.w - 4, cv.h - 8, P["pan"], accent, "IP → MAC · conflict = one IP, many MACs")
+        y = 7
+        if not D or not D["rows"]:
+            cv.text(4, y, "listening — no ARP replies yet.", P["dim"]); return
+        for r in D["rows"]:
+            if y >= cv.h - 3:
+                break
+            star = "  ← YOUR GATEWAY" if r["gw"] else ""
+            cv.text(4, y, f"{r['ip']:<16}{star}", P["bad"] if r["conflict"] else P["txt"]); y += 1
+            for mc in r["macs"]:
+                if y >= cv.h - 3:
+                    break
+                cv.text(8, y, f"{mc}  {oui_vendor(mc) or '?'}"[:cv.w - 10],
+                        P["warn"] if r["conflict"] else P["dim"]); y += 1
+
+
+class _DhcpWatchScreen(_LanCaptureScreen):
+    """Live rogue-DHCP detector: more than one server handing out leases."""
+    name = "ROGUE-DHCP DETECTOR"
+    help_lines = ("live DHCP offer/ack capture",
+                  "more than one server = possible rogue / MITM",
+                  "+   add another window", "q   stop early & show verdict")
+
+    def __init__(self, state, dev, secs, gw, **kw):
+        super().__init__(state, dev, secs, **kw)
+        self.gw = gw
+        self._servers = {}
+
+    def _tshark_filter(self):
+        return "dhcp.option.dhcp_message_type==2 || dhcp.option.dhcp_message_type==5"
+
+    def _tshark_fields(self):
+        return ("dhcp.option.dhcp_server_id", "eth.src")
+
+    def _ingest(self, cols):
+        sid, mac = cols
+        if not sid:
+            return
+        fire = False
+        with self._lock:
+            self._servers.setdefault(sid, set()).add(mac)
+            if len(self._servers) > 1 and not self._notified:
+                self._notified = True; fire = True; n = len(self._servers)
+        if fire:
+            notify(self.state, "⚠ AEGIS: rogue DHCP", f"{n} DHCP servers on your LAN")
+
+    def data(self):
+        with self._lock:
+            out = [dict(sid=sid, macs=sorted(m for m in macs if m), gw=(sid == self.gw))
+                   for sid, macs in self._servers.items()]
+            return dict(servers=out, nservers=len(self._servers), err=self._err,
+                        elapsed=time.monotonic() - self._started)
+
+    def draw(self, cv, P, D):
+        rogue = bool(D and D["nservers"] > 1)
+        accent = P["bad"] if rogue else P["acc"]
+        cv.gtext(2, 0, "▚▚ ROGUE-DHCP DETECTOR", accent, P["bad"])
+        cv.text(27, 0, f"{self.dev} · + extend · ? help · q stop", P["dim"])
+        el = D["elapsed"] if D else 0.0
+        self._countdown(cv, P, accent, el)
+        cv.text(2, 3, f"{D['nservers'] if D else 0} DHCP server(s) answering",
+                P["bad"] if rogue else P["txt"])
+        if D and D["err"]:
+            cv.panel(2, 5, cv.w - 4, 4, P["pan"], P["bad"], "CAPTURE ERROR")
+            cv.text(4, 7, D["err"][:cv.w - 8], P["warn"]); return
+        cv.panel(2, 5, cv.w - 4, cv.h - 8, P["pan"], accent, "DHCP SERVERS · >1 = possible rogue / MITM")
+        y = 7
+        if not D or not D["servers"]:
+            cv.text(4, y, "listening — trigger a lease renewal to speed this up.", P["dim"]); return
+        for s in D["servers"]:
+            if y >= cv.h - 3:
+                break
+            tag = "  ← your real gateway" if s["gw"] else "  ⚠ UNEXPECTED"
+            cv.text(4, y, f"server {s['sid']}{tag}", P["ok"] if s["gw"] else accent); y += 1
+            if s["macs"]:
+                cv.text(8, y, f"mac {', '.join(s['macs'])}"[:cv.w - 10], P["dim"]); y += 1
+
+
+class _OmniviewScreen(Screen):
+    """OMNIVIEW on the shared engine: airodump + a deauth tshark reader + a BLE
+    scanner feed shared buffers; a builder thread turns them into a render
+    snapshot (and logs real attacks) every few seconds, so the UI never stalls."""
+    name = "OMNIVIEW"
+    help_lines = ("airspace + deauth + BLE + LAN, live",
+                  "IP = device on your LAN", "q  stop & free the radio")
+
+    def __init__(self, state, **kw):
+        super().__init__(state, **kw)
+        self.caps = state["caps"]
+        self.have_air = bool(self.caps.get("wifi")) and bool(self.caps.get("root"))
+        self.stop_ev = threading.Event()
+        self.attackers = {}; self.atk_lock = threading.Lock()
+        self.ble = {}; self.ble_lock = threading.Lock()
+        self.procs = []; self.mon = None; self.iface = None
+        self.prefix = os.path.join(state["settings"]["workdir"], "aegis_omni")
+        self.known = {s.lower() for s in state["settings"].get("known_ssids", [])}
+        self.lan = {}
+        self._cyc = 0
+        self._prev_counts = {}
+        self._prev_t = time.time()
+        self._snap_lock = threading.Lock()
+        self._snap = None
+
+    # ---- lifecycle ----
+    def on_start(self):
+        import glob
+        caps = self.caps
+        if self.have_air:
+            self.iface = _pick_wifi(self.state, caps["wifi"])
+            ok, self.mon = _start_monitor(self.iface)
+            if ok:
+                for f in glob.glob(self.prefix + "*"):
+                    try:
+                        os.remove(f)
+                    except Exception:
+                        pass
+                self.procs.append(subprocess.Popen(
+                    ["airodump-ng", "--write-interval", "1", "-w", self.prefix,
+                     "--output-format", "csv", self.mon],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+                threading.Thread(target=self._deauth_reader, daemon=True).start()
+            else:
+                self.have_air = False
+        if caps.get("bt"):
+            threading.Thread(target=self._ble_reader, daemon=True).start()
+        self.lan = _lan_hosts(caps)
+        threading.Thread(target=self._builder, daemon=True).start()
+
+    def on_stop(self):
+        import glob
+        self.stop_ev.set()
+        for p in self.procs:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+        if self.mon and self.iface:
+            _stop_monitor(self.iface)
+        for f in glob.glob(self.prefix + "*"):
+            try:
+                os.remove(f)
+            except Exception:
+                pass
+
+    # ---- capture feeders ----
+    def _deauth_reader(self):
+        try:
+            p = subprocess.Popen(
+                ["tshark", "-i", self.mon, "-l", "-Y",
+                 "wlan.fc.type_subtype==0x0c || wlan.fc.type_subtype==0x0a",
+                 "-T", "fields", "-e", "wlan.sa", "-e", "wlan.da", "-e", "wlan.bssid"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            self.procs.append(p)
+            for line in p.stdout:
+                if self.stop_ev.is_set():
+                    break
+                parts = (line.split("\t") + ["", "", ""])[:3]
+                sa, da, bssid = (x.strip() for x in parts)
+                if not sa:
+                    continue
+                with self.atk_lock:
+                    a = self.attackers.setdefault(sa, dict(n=0, targets=set(), bssids=set()))
+                    a["n"] += 1
+                    if da and da.lower() != "ff:ff:ff:ff:ff:ff":
+                        a["targets"].add(da)
+                    elif da:
+                        a["targets"].add("broadcast")
+                    if bssid:
+                        a["bssids"].add(bssid)
+        except Exception as e:
+            _dbg(f"omniview deauth reader: {e}")
+
+    def _ble_reader(self):
+        while not self.stop_ev.is_set():
+            try:
+                found = _ble_pass(6)
+                with self.ble_lock:
+                    self.ble.clear(); self.ble.update(found)
+            except Exception as e:
+                _dbg(f"omniview ble: {e}")
+            self.stop_ev.wait(3)
+
+    # ---- snapshot builder (off the UI thread) ----
+    def _builder(self):
+        while not self.stop_ev.is_set():
+            try:
+                self._cyc += 1
+                aps, clients = ([], [])
+                if self.have_air:
+                    aps, clients = _parse_airodump_text(read_text(self.prefix + "-01.csv"))
+                with self.atk_lock:
+                    atk = {sa: dict(n=a["n"], targets=set(a["targets"]),
+                                    bssids=set(a["bssids"])) for sa, a in self.attackers.items()}
+                with self.ble_lock:
+                    bl = dict(self.ble)
+                if self._cyc % 6 == 0:
+                    self.lan = _lan_hosts(self.caps)
+                snap = self._build_snapshot(aps, clients, atk, dict(self.lan), bl)
+                with self._snap_lock:
+                    self._snap = snap
+            except Exception as e:
+                _dbg(f"omniview builder: {e}")
+            self.stop_ev.wait(3)
+
+    def _build_snapshot(self, aps, clients, atk, lan, bl):
+        bss2ess = {a["bssid"]: a["essid"] for a in aps if a.get("essid")}
+        mac2ip = {m.lower(): ip for ip, m in lan.items()}
+        now = time.time(); dt = max(0.5, now - self._prev_t)
+        deauth = None
+        if atk:
+            mine = {i["mac"].lower() for i in self.caps["ifaces"] if i["mac"]}
+            rows = []
+            for sa, a in sorted(atk.items(), key=lambda x: -x[1]["n"])[:6]:
+                vend = oui_vendor(sa) if not is_randomized_mac(sa) else "SPOOFED"
+                bss = next(iter(a["bssids"]), "")
+                apname = bss2ess.get(bss, "")
+                tgts = list(a["targets"])
+                at_you = any(t.lower() in mine for t in tgts)
+                vmac = tgts[0] if tgts and tgts[0] != "broadcast" else ""
+                if at_you:
+                    victim = "YOU"
+                elif vmac:
+                    vip = mac2ip.get(vmac.lower(), "")
+                    vv = oui_vendor(vmac) if not is_randomized_mac(vmac) else ""
+                    extra = ", ".join(x for x in (vip, vv) if x)
+                    victim = vmac + (f" ({extra})" if extra else "")
+                elif apname:
+                    victim = f"all clients of {apname}"
+                else:
+                    victim = "everyone (broadcast)"
+                rate = round(max(0, a["n"] - self._prev_counts.get(sa, 0)) / dt, 1)
+                rows.append(dict(n=a["n"], rate=rate, src=sa, vend=vend,
+                                 victim=victim, ap=apname or bss))
+                if a["n"] - self._prev_counts.get(sa, 0) > 0:
+                    _log_attack(self.state, "deauth", src=sa, src_vendor=vend,
+                                target=victim, bssid=bss, essid=apname,
+                                detail=f"omniview {a['n']} pkts")
+            tot = sum(a["n"] for a in atk.values())
+            rate_tot = round(sum(max(0, a["n"] - self._prev_counts.get(sa, 0))
+                                 for sa, a in atk.items()) / dt, 1)
+            deauth = dict(tot=tot, rate=rate_tot, rows=rows)
+        self._prev_counts = {sa: a["n"] for sa, a in atk.items()}
+        self._prev_t = now
+
+        def _pw(p):
+            try:
+                return int(p)
+            except Exception:
+                return -99
+        aps2 = sorted(aps, key=lambda a: _pw(a["power"]), reverse=True)
+        aprows = []
+        for a in aps2[:8]:
+            ess = (a["essid"] or "(hidden)")[:16]
+            sec = ("WPA3" if "WPA3" in a["privacy"] else "WPA2" if "WPA2" in a["privacy"]
+                   else "WEP" if "WEP" in a["privacy"] else "OPN" if "OPN" in a["privacy"]
+                   else (a["privacy"][:4] or "?"))
+            aprows.append(dict(power=a["power"], sec=sec, ess=ess,
+                               ip=mac2ip.get(a["bssid"].lower(), ""),
+                               mine=bool(self.known) and a["essid"].lower() in self.known))
+        crows = []
+        for cl in sorted(clients, key=lambda x: _pw(x["power"]), reverse=True)[:5]:
+            ap = cl["bssid"] if cl["bssid"] and cl["bssid"] != "(not associated)" else "roaming"
+            crows.append(dict(power=cl["power"], mac=cl["mac"],
+                              ip=mac2ip.get(cl["mac"].lower(), ""), ap=ap[:14]))
+        brows = []
+        for mac, d in sorted(bl.items(), key=lambda x: (x[1].get("rssi") or -99), reverse=True)[:5]:
+            brows.append(dict(rssi=d.get("rssi"), mac=mac,
+                              name=(d.get("name") or "")[:20], ip=mac2ip.get(mac.lower(), "")))
+
+        def _ipkey(x):
+            try:
+                return tuple(int(p) for p in x.split("."))
+            except Exception:
+                return (999,)
+        lrows = []
+        for ip in sorted(lan, key=_ipkey)[:6]:
+            lrows.append(dict(ip=ip, mac=lan[ip], vendor=oui_vendor(lan[ip]) or ""))
+        air_status = None
+        if not atk and self.have_air:
+            air_status = (f"radio OK — {len(aps)} APs · 0 deauth on air" if aps
+                          else "0 APs seen — this card isn't capturing (monitor failed / wrong card)")
+        return dict(n_atk=len(atk), naps=len(aps), nclients=len(clients),
+                    nble=len(bl), nlan=len(lan), deauth=deauth, aps=aprows,
+                    clients=crows, ble=brows, lan=lrows, have_air=self.have_air,
+                    air_status=air_status)
+
+    def data(self):
+        with self._snap_lock:
+            return self._snap
+
+    def _pcol(self, P, p):
+        try:
+            v = int(p)
+        except Exception:
+            return P["dim"]
+        return P["ok"] if v > -55 else P["warn"] if v > -70 else P["bad"]
+
+    def draw(self, cv, P, D):
+        cv.gtext(2, 0, "▚▚ OMNIVIEW", P["acc"], P["bad"])
+        cv.text(14, 0, "see everything · live · ? help · q stop", P["dim"])
+        if D is None:
+            cv.text(2, 2, "starting capture…", P["dim"]); return
+        head = (f"{'⚠ ' + str(D['n_atk']) + ' deauth src' if D['n_atk'] else 'no deauth'}"
+                f"   ·   {D['naps']} APs · {D['nclients']} clients · {D['nble']} BLE · {D['nlan']} LAN")
+        cv.text(2, 2, head, P["bad"] if D["n_atk"] else P["ok"])
+        y = 4
+        if D["deauth"]:
+            dd = D["deauth"]
+            cv.panel(2, y, cv.w - 4, min(2 + len(dd["rows"]), cv.h - y - 10),
+                     P["pan"], P["bad"],
+                     f"DEAUTH ATTACKS · {dd['tot']} pkts · {dd['rate']}/s now")
+            y += 2
+            for r in dd["rows"]:
+                if y >= cv.h - 10:
+                    break
+                cv.text(4, y, f"{r['n']:>5}× {r['rate']:>5}/s  {r['src']} [{r['vend']}]"[:cv.w - 6], P["bad"])
+                cv.text(60, y, f"→ {r['victim']}"[:cv.w - 62], P["warn"])
+                y += 1
+            y += 1
+        elif D["air_status"]:
+            cv.text(2, y, D["air_status"], P["ok"] if D["naps"] else P["warn"]); y += 2
+
+        def section(title, color):
+            nonlocal y
+            if y < cv.h - 3:
+                cv.text(2, y, title, color); y += 1
+
+        if D["aps"]:
+            section("AIRSPACE — access points  (IP = on your LAN)", P["acc"])
+            for a in D["aps"]:
+                if y >= cv.h - 2:
+                    break
+                cv.text(4, y, f"{a['power']:>4}", self._pcol(P, a["power"]))
+                cv.text(9, y, f"{a['sec']:<4} {a['ess']:<16}", P["txt"])
+                cv.text(31, y, a["ip"] or "off-LAN/enc", P["ok"] if a["ip"] else P["dim"])
+                if a["mine"]:
+                    cv.text(49, y, "◄ yours", P["ok"])
+                y += 1
+        if D["ble"] and y < cv.h - 3:
+            section("BLUETOOTH — nearby  (BLE has no IP)", P["acc"])
+            for b in D["ble"]:
+                if y >= cv.h - 2:
+                    break
+                cv.text(4, y, f"{str(b['rssi'] or '?'):>4}", self._pcol(P, b["rssi"]))
+                cv.text(9, y, f"{b['mac']}  {b['name']}"[:cv.w - 11], P["txt"]); y += 1
+        if D["lan"] and y < cv.h - 3:
+            section("LAN — hosts on your network", P["ok"])
+            for h in D["lan"]:
+                if y >= cv.h - 2:
+                    break
+                cv.text(4, y, f"{h['ip']:<15} {h['mac']}  {h['vendor']}"[:cv.w - 6], P["txt"]); y += 1
+        cv.text(2, cv.h - 1, "IP = on your LAN · off-LAN/enc = other network · BLE has no IP", P["dim"])
 
 
 def do_visual(state):
@@ -5201,13 +6736,13 @@ def do_visual(state):
     import termios, tty
     fd = sys.stdin.fileno(); oldt = termios.tcgetattr(fd)
     _vz_term_enter()
-    D = _vz_snapshot(state); last = time.time()
+    snap = _VZSnapshotThread(state); snap.start()   # data off the UI thread
     try:
         tty.setraw(fd)
         t = 0.0
+        prev = None
         while True:
-            if time.time() - last > 3.0:
-                D = _vz_snapshot(state); last = time.time()
+            D = snap.latest() or _vz_loading_snapshot()
             name, fn = VZ_DESIGNS[di]; P = VZ_PAL[VZ_PALETTES[pi]]
             cols, rows = shutil.get_terminal_size((100, 34)); W = min(cols, 240); H = min(rows, 64)
             cv = VZCanvas(W, H); cv.vgrad(P["bt"], P["bb"]); _vz_header(cv, P, VZ_PALETTES[pi])
@@ -5216,8 +6751,8 @@ def do_visual(state):
             except Exception:
                 pass
             _vz_draw_picker(cv, P, di, pi, open_)
-            sys.stdout.write(cv.frame_abs()); sys.stdout.flush()
-            k = _vz_readkey(0.07); t += 0.16
+            sys.stdout.write(cv.frame_diff(prev)); sys.stdout.flush(); prev = cv
+            k = _vz_readkey(0.07); t += 0.16     # one key per redraw — stepwise, never batched
             if k == 'UP':
                 di = (di-1) % len(VZ_DESIGNS); open_ = True
             elif k == 'DOWN':
@@ -5229,7 +6764,7 @@ def do_visual(state):
             elif k == 'SPACE':
                 open_ = not open_
             elif k in ('r', 'R'):
-                D = _vz_snapshot(state); last = time.time()
+                pass                         # data auto-refreshes on the worker thread
             elif k == 'ENTER':
                 state["settings"]["vz_design"] = VZ_DESIGNS[di][0]
                 state["settings"]["vz_palette"] = VZ_PALETTES[pi]
@@ -5243,6 +6778,7 @@ def do_visual(state):
     except Exception:
         pass
     finally:
+        snap.stop()
         termios.tcsetattr(fd, termios.TCSADRAIN, oldt)
         _vz_term_exit()
         sys.stdout.write("\033[2J\033[H")
@@ -5582,27 +7118,39 @@ def do_home_canvas(state):
     if not _TTY:
         return panel_loop(state)
     build_dispatch()
-    # flatten MENU into rows + selectable nav
+    # flatten MENU into rows + selectable nav; sect_starts = first item of each section
     rows = []
     nav = []
+    sect_starts = []
+    pending_sect = True
     for r in MENU:
         if r[0] == "sect":
-            rows.append(("sect", r[1]))
+            rows.append(("sect", r[1])); pending_sect = True
         else:
             key, label, note, fn, lit = r
             rows.append(("cmd", (key, label, note, fn)))
             nav.append(len(rows)-1)
+            if pending_sect:
+                sect_starts.append(len(nav)-1); pending_sect = False
+    if not sect_starts:
+        sect_starts = [0]
     cursor = 0
+    lastk = state["settings"].get("last_cmd_key")      # restore where you were
+    if lastk:
+        for ni, ri in enumerate(nav):
+            if rows[ri][1][0] == lastk:
+                cursor = ni; break
     pi = 0
     if state["settings"].get("vz_palette") in VZ_PALETTES:
         pi = VZ_PALETTES.index(state["settings"]["vz_palette"])
     import termios, tty
     fd = sys.stdin.fileno(); oldt = termios.tcgetattr(fd)
-    D = _vz_snapshot(state); last = time.time()
+    # Data is collected on a background thread so slow probes never freeze the
+    # UI. We paint instantly with a loading placeholder and fill in when ready.
+    snap = _VZSnapshotThread(state); snap.start()
     _vz_term_enter()
 
     def run_cmd(fn):
-        nonlocal D, last
         termios.tcsetattr(fd, termios.TCSADRAIN, oldt)
         _vz_term_exit()
         try:
@@ -5612,14 +7160,30 @@ def do_home_canvas(state):
         except Exception as e:  # noqa
             print(f"{C('bad')}error: {e}{RESET}"); ask("enter…")
         _vz_term_enter(); tty.setraw(fd)
-        D = _vz_snapshot(state); last = time.time()
+        # the worker refreshes on its own cadence — no blocking snapshot here
 
     try:
         tty.setraw(fd)
         t = 0.0
+        prev = None
+        full = True          # first frame, and any frame after a sub-command, repaints whole
+        filt = ""            # live "/" filter query
+        filtering = False    # True while typing into the filter
         while True:
-            if time.time() - last > 3.0:
-                D = _vz_snapshot(state); last = time.time()
+            D = snap.latest() or _vz_loading_snapshot()
+            # filtered view of the command list ("/" to filter by name/key/note)
+            if filt:
+                fl = filt.lower()
+                view = [ri for ri in nav
+                        if fl in (rows[ri][1][0] + " " + rows[ri][1][1] + " "
+                                  + (rows[ri][1][2] or "")).lower()]
+            else:
+                view = nav
+            if view:
+                cursor = max(0, min(cursor, len(view) - 1))
+                sel_row = view[cursor]
+            else:
+                sel_row = None
             P = VZ_PAL[VZ_PALETTES[pi]]
             cols, rws = shutil.get_terminal_size((120, 40)); W = min(cols, 240); H = min(rws, 64)
             cv = VZCanvas(W, H); cv.vgrad(P["bt"], P["bb"])
@@ -5628,55 +7192,132 @@ def do_home_canvas(state):
             cv.text(W-len(VZ_PALETTES[pi])-2, 0, VZ_PALETTES[pi], P["acc"])
             # ---- left command deck ----
             DW = 48
-            cv.panel(2, 2, DW, H-4, P["pan"], P["acc"], "COMMAND DECK")
+            deck_title = f"COMMAND DECK · /{filt}" if (filtering or filt) else "COMMAND DECK"
+            cv.panel(2, 2, DW, H-4, P["pan"], P["acc"], deck_title)
             vh = H-7
-            sel_row = nav[cursor]
-            top = max(0, min(sel_row - vh//2, len(rows)-vh))
-            y = 4
-            for ri in range(top, min(top+vh, len(rows))):
-                kind, payload = rows[ri]
-                if kind == "sect":
-                    cv.text(4, y, "▓ "+payload, P["acc"], P["pan"])
-                    for xx in range(4+len(payload)+3, DW-1):
-                        cv.cell(xx, y, '─', _vz_lerp(P["pan"], P["dim"], 0.5), P["pan"])
+            if filt:
+                # flat filtered list, cursor-centered
+                if not view:
+                    cv.text(4, 4, "no match — Esc clears, keep typing to refine", P["dim"], P["pan"])
                 else:
-                    key, label, note, fn = payload
-                    hot = (ri == sel_row)
-                    if hot:
-                        for k in range(1, DW-1):
-                            cv.cell(2+k, y, ' ', P["bt"], P["acc"])
-                        cv.text(4, y, f"▸ [{key}] {label}", P["bt"], P["acc"])
+                    ftop = max(0, min(cursor - vh//2, len(view)-vh)) if len(view) > vh else 0
+                    y = 4
+                    for vi in range(ftop, min(ftop+vh, len(view))):
+                        key, label, note, fn = rows[view[vi]][1]
+                        if vi == cursor:
+                            for k in range(1, DW-1):
+                                cv.cell(2+k, y, ' ', P["bt"], P["acc"])
+                            cv.text(4, y, f"▸ [{key}] {label}"[:DW-4], P["bt"], P["acc"])
+                        else:
+                            cv.text(4, y, f"  [{key}] {label}"[:DW-4], P["txt"], P["pan"])
+                        y += 1
+            else:
+                top = max(0, min(sel_row - vh//2, len(rows)-vh))
+                y = 4
+                for ri in range(top, min(top+vh, len(rows))):
+                    kind, payload = rows[ri]
+                    if kind == "sect":
+                        cv.text(4, y, "▓ "+payload, P["acc"], P["pan"])
+                        for xx in range(4+len(payload)+3, DW-1):
+                            cv.cell(xx, y, '─', _vz_lerp(P["pan"], P["dim"], 0.5), P["pan"])
                     else:
-                        cv.text(4, y, f"  [{key}] ", P["warn"] if not hot else P["bt"], P["pan"])
-                        cv.text(4+8+len(key), y, label[:DW-14-len(key)], P["txt"], P["pan"])
-                y += 1
-                if y >= 2+(H-4)-1:
-                    break
+                        key, label, note, fn = payload
+                        hot = (ri == sel_row)
+                        if hot:
+                            for k in range(1, DW-1):
+                                cv.cell(2+k, y, ' ', P["bt"], P["acc"])
+                            cv.text(4, y, f"▸ [{key}] {label}", P["bt"], P["acc"])
+                        else:
+                            cv.text(4, y, f"  [{key}] ", P["warn"] if not hot else P["bt"], P["pan"])
+                            cv.text(4+8+len(key), y, label[:DW-14-len(key)], P["txt"], P["pan"])
+                    y += 1
+                    if y >= 2+(H-4)-1:
+                        break
             # ---- right widgets ----
             _vz_home_right(cv, P, D, DW+4, t)
             # ---- hint bar ----
             hb = H-1
+            barbg = _vz_lerp(P["pan"], P["acc"], 0.25)
             for i in range(W):
-                cv.cell(i, hb, ' ', P["bt"], _vz_lerp(P["pan"], P["acc"], 0.25))
-            cur_cmd = rows[sel_row][1]
-            cv.text(2, hb, f"↑↓ move · ⏎ run [{cur_cmd[0]}] {cur_cmd[1][:20]} · ◂▸ palette · q quit",
-                    P["txt"], _vz_lerp(P["pan"], P["acc"], 0.25))
-            sys.stdout.write(cv.frame_abs()); sys.stdout.flush()
+                cv.cell(i, hb, ' ', P["bt"], barbg)
+            if filtering:
+                keys_hint = "type to filter · ↑↓ move · ⏎ run · Esc clear"
+            else:
+                keys_hint = "↑↓ move · / filter · Tab sect · ⏎ run · ◂▸ theme · q quit"
+            # left: live description of the highlighted command (self-documenting)
+            if sel_row is not None:
+                ckey, clabel, cnote, _cfn = rows[sel_row][1]
+                desc = f"[{ckey}] {clabel}" + (f" — {cnote}" if cnote else "")
+            else:
+                desc = f"/{filt}  (no match)"
+            maxdesc = max(0, W - len(keys_hint) - 4)
+            cv.text(2, hb, desc[:maxdesc], P["bt"], barbg)
+            cv.text(max(2, W - len(keys_hint) - 2), hb, keys_hint, P["txt"], barbg)
+            sys.stdout.write(cv.frame_abs() if full else cv.frame_diff(prev))
+            sys.stdout.flush(); prev = cv; full = False
+            # One key per redraw: the diff frame is ~3ms and readkey returns
+            # instantly when a key is already buffered, so a held arrow is drawn
+            # step by step and still keeps up — never batched into a jump.
             k = _vz_readkey(0.07); t += 0.16
-            if k == 'UP':
-                cursor = (cursor-1) % len(nav)
+            nview = max(1, len(view))
+            # ---- filter-typing mode: letters edit the query, not run commands ----
+            if filtering:
+                if k == 'UP':
+                    cursor = (cursor-1) % nview
+                elif k == 'DOWN':
+                    cursor = (cursor+1) % nview
+                elif k in ('\x7f', '\x08', 'BACKSPACE'):
+                    filt = filt[:-1]; cursor = 0; full = True
+                elif k == 'ESC':
+                    filtering = False; filt = ""; cursor = 0; full = True
+                elif k == 'ENTER':
+                    if sel_row is not None:
+                        ckey, label, note, fn = rows[sel_row][1]
+                        filtering = False; filt = ""; full = True
+                        if ckey == "q":
+                            break
+                        if fn:
+                            run_cmd(fn); cursor = 0
+                elif k and len(k) == 1 and k.isprintable():
+                    filt += k; cursor = 0; full = True
+                elif k == '\x03':
+                    break
+                continue
+            # ---- normal navigation ----
+            if k == '/':
+                filtering = True; filt = ""; cursor = 0; full = True
+            elif k == 'UP':
+                cursor = (cursor-1) % nview
             elif k == 'DOWN':
-                cursor = (cursor+1) % len(nav)
+                cursor = (cursor+1) % nview
             elif k == 'LEFT':
                 pi = (pi-1) % len(VZ_PALETTES); state["settings"]["vz_palette"] = VZ_PALETTES[pi]
             elif k == 'RIGHT':
                 pi = (pi+1) % len(VZ_PALETTES); state["settings"]["vz_palette"] = VZ_PALETTES[pi]
+            elif k == 'HOME':
+                cursor = 0
+            elif k == 'END':
+                cursor = nview - 1
+            elif k == 'PGUP':
+                cursor = max(0, cursor - 10)
+            elif k == 'PGDN':
+                cursor = min(nview - 1, cursor + 10)
+            elif k == 'TAB':                       # jump to next section's first item
+                cursor = next((s for s in sect_starts if s > cursor), sect_starts[0])
+            elif k == 'BTAB':                      # back: this section's top, else previous section
+                cur_start = max((s for s in sect_starts if s <= cursor), default=sect_starts[0])
+                if cur_start < cursor:
+                    cursor = cur_start
+                else:
+                    prevs = [s for s in sect_starts if s < cursor]
+                    cursor = prevs[-1] if prevs else sect_starts[-1]
             elif k == 'ENTER':
-                key, label, note, fn = rows[nav[cursor]][1]
-                if key == "q":
-                    break
-                if fn:
-                    run_cmd(fn)
+                if sel_row is not None:
+                    ckey, label, note, fn = rows[sel_row][1]
+                    if ckey == "q":
+                        break
+                    if fn:
+                        run_cmd(fn); full = True
             elif k and len(k) == 1 and k.isprintable():
                 # direct single-char shortcut
                 for ni, ri in enumerate(nav):
@@ -5686,15 +7327,20 @@ def do_home_canvas(state):
                         if kk == "q":
                             raise KeyboardInterrupt
                         if fn:
-                            run_cmd(fn)
+                            run_cmd(fn); full = True
                         break
-            elif k in ('\x03',):
+            elif k == '\x03':
                 break
     except KeyboardInterrupt:
         pass
     except Exception:
         pass
     finally:
+        snap.stop()
+        try:
+            state["settings"]["last_cmd_key"] = rows[nav[cursor]][1][0]   # remember cursor
+        except Exception:
+            pass
         termios.tcsetattr(fd, termios.TCSADRAIN, oldt)
         _vz_term_exit()
         sys.stdout.write("\033[2J\033[H")
