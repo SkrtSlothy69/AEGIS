@@ -1,3 +1,0 @@
-#!/usr/bin/env bash
-# AEGIS launcher — defensive OPSEC panel
-exec sudo python "$(dirname "$(readlink -f "$0")")/bin/aegis.py" "$@"
