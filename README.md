@@ -73,6 +73,15 @@ These make AEGIS more than a set of independent checks:
   the live posture at export time. The HTML audit report is a full forensic
   package too — it folds in correlated attack chains, attacker dossiers, and
   baseline-drift status alongside the posture findings.
+- **Detection coverage (`rc`)** closes the loop with the offensive side. A
+  companion tool (LANCUT) self-reports the actions it actually put on the air to
+  a shared activity bus; `rc` reads that as ground truth and scores AEGIS's *own*
+  detections against it — DETECTED / MISSED / no-detector with a coverage %, and
+  a "close the gaps" list naming the exact detector and channel that would have
+  caught each miss. The bus is explicitly self-reported ground truth and is never
+  relabeled as an AEGIS detection; a MISS means no detector was listening then,
+  not that detection is broken. It reasons only over real logged events on both
+  sides.
 - **Headless `--watch`** runs all of the above on an interval with no TUI,
   desktop-notifying only when posture gets worse, drift turns HIGH, or a new
   confirmed attack chain appears.
