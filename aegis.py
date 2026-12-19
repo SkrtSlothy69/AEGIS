@@ -1101,6 +1101,49 @@ def _slow_findings_by(caps):
 # ---------------------------------------------------------------------------
 # scorecard
 # ---------------------------------------------------------------------------
+def _area_points(findings):
+    """Exposure points for one audit area (same weighting as the grade)."""
+    return sum(SEV_WEIGHT.get(f.get("sev"), 0) for f in (findings or []))
+
+
+def run_all_audits(caps, parallel=True):
+    """Run every audit and return (grouped, timings).
+
+    grouped = [(title, findings), …] in ALL_AUDITS order; timings = {title: secs}.
+    The audits are independent read-only probes, so they run concurrently by
+    default — a big win, because a slow one (checkupdates can block ~25s) no
+    longer serializes the whole sweep behind it. Set parallel=False for a
+    deterministic serial run (used by the headless self-test)."""
+    results, timings = {}, {}
+
+    def _one(title, fn):
+        t0 = time.monotonic()
+        try:
+            fs = fn(caps)
+        except Exception as e:  # noqa
+            fs = [finding(title, "INFO", f"{title}: check failed", str(e))]
+        return title, fs, time.monotonic() - t0
+
+    if parallel and len(ALL_AUDITS) > 1:
+        import concurrent.futures as _cf
+        try:
+            with _cf.ThreadPoolExecutor(max_workers=min(8, len(ALL_AUDITS))) as ex:
+                for title, fs, dt in ex.map(lambda tf: _one(*tf), ALL_AUDITS):
+                    results[title] = fs; timings[title] = dt
+        except Exception as e:
+            _dbg(f"run_all_audits parallel fell back to serial: {e}")
+            results.clear(); timings.clear()
+            for t, fn in ALL_AUDITS:
+                _t, fs, dt = _one(t, fn)
+                results[_t] = fs; timings[_t] = dt
+    else:
+        for t, fn in ALL_AUDITS:
+            _t, fs, dt = _one(t, fn)
+            results[_t] = fs; timings[_t] = dt
+    grouped = [(t, results.get(t, [])) for t, _ in ALL_AUDITS]
+    return grouped, timings
+
+
 def scorecard(findings):
     total = sum(SEV_WEIGHT.get(f["sev"], 0) for f in findings)
     highs = sum(1 for f in findings if f["sev"] == "HIGH")
@@ -1132,6 +1175,69 @@ def print_scorecard(sc):
           f"{C('pu')}{sc['lows']} low{RESET}")
 
 
+# audit-area title -> (harden handler name, short action label). Names, not
+# function objects, because the handlers are defined later in the file; they're
+# resolved via globals() at apply time.
+_FIX_ACTIONS = {
+    "MAC addresses": ("do_harden_mac", "randomize exposed MAC(s)"),
+    "Bluetooth posture": ("do_harden_bt", "power Bluetooth off / non-discoverable"),
+    "Firewall": ("do_harden_firewall", "load default-deny firewall"),
+    "DNS privacy": ("do_harden_dns", "enable encrypted DNS"),
+    "Hostname / name leak": ("do_harden_nameleak", "disable name-leak services"),
+}
+
+
+def print_subgrades(grouped):
+    """Per-domain breakdown: exposure points per audit area, worst-first, so you
+    can see which domain is dragging the grade down."""
+    rows = [(t, _area_points(fs),
+             sum(1 for f in fs if f.get("sev") == "HIGH"),
+             sum(1 for f in fs if f.get("sev") == "MED"),
+             sum(1 for f in fs if f.get("sev") == "LOW")) for t, fs in grouped]
+    rows.sort(key=lambda r: -r[1])
+    print(f"  {C('hi')}BY DOMAIN{RESET} {C('dim')}(worst first){RESET}")
+    for t, pts, h, mm, l in rows:
+        if pts == 0:
+            glyph = f"{C('ok')}✓{RESET}"
+        else:
+            col = C("bad") if h else C("warn") if mm else C("pu")
+            glyph = f"{col}●{RESET}"
+        cnt = []
+        if h:
+            cnt.append(f"{C('bad')}{h}H{RESET}")
+        if mm:
+            cnt.append(f"{C('warn')}{mm}M{RESET}")
+        if l:
+            cnt.append(f"{C('pu')}{l}L{RESET}")
+        cnts = " ".join(cnt) or f"{C('ok')}clean{RESET}"
+        print(f"    {glyph} {t:<26} {C('dim')}{pts:>2}pt{RESET}  {cnts}")
+
+
+def _top_fixes(grouped, limit=3):
+    """Worst findings that map to an actionable harden handler, worst-first.
+    Returns [(area_title, finding, handler_name, action_label)]."""
+    sev_rank = {"HIGH": 0, "MED": 1, "LOW": 2}
+    best = {}                      # handler -> (rank, count, title, worst finding, handler, label)
+    for title, fs in (grouped or []):
+        act = _FIX_ACTIONS.get(title)
+        if not act:
+            continue
+        hn, lbl = act
+        for f in (fs or []):
+            if f.get("sev") not in sev_rank:
+                continue
+            r = sev_rank[f["sev"]]
+            cur = best.get(hn)
+            if cur is None:
+                best[hn] = [r, 1, title, f, hn, lbl]
+            else:
+                cur[1] += 1                      # count how many findings this one action clears
+                if r < cur[0]:                   # keep the worst finding as the headline
+                    cur[0], cur[2], cur[3] = r, title, f
+    ranked = sorted(best.values(), key=lambda x: (x[0], -x[1]))
+    return [(t, f, hn, lbl, n) for _r, n, t, f, hn, lbl in ranked[:limit]]
+
+
 # ---------------------------------------------------------------------------
 # full audit flow
 # ---------------------------------------------------------------------------
@@ -1139,33 +1245,66 @@ def do_full_audit(state):
     caps = state["caps"]
     clear()
     banner()
-    _bar("FULL OPSEC AUDIT", "read-only · nothing changed")
+    _bar("FULL OPSEC AUDIT", "read-only · nothing changed · parallel")
+    print(f"\n  {C('dim')}running {len(ALL_AUDITS)} checks in parallel…{RESET}")
+    t0 = time.monotonic()
+    all_f, timings = run_all_audits(caps, parallel=True)
+    elapsed = time.monotonic() - t0
+    clear(); banner()
+    _bar("FULL OPSEC AUDIT", "read-only · nothing changed · parallel")
     print()
-    all_f = []
-    for title, fn in ALL_AUDITS:
-        try:
-            fs = fn(caps)
-        except Exception as e:  # noqa
-            fs = [finding(title, "INFO", f"{title}: check failed", str(e))]
-        print(f"{C('pu')}▸ {C('hi')}{title}{RESET}")
+    for title, fs in all_f:
+        dt = timings.get(title, 0.0)
+        tcol = C("dim") if dt < 1 else C("warn") if dt < 5 else C("bad")
+        tstr = f"{dt*1000:.0f}ms" if dt < 1 else f"{dt:.1f}s"
+        print(f"{C('pu')}▸ {C('hi')}{title}{RESET}  {tcol}{tstr}{RESET}")
         for f in fs:
             print_finding(f)
-        all_f.append((title, fs))
         print()
     flat = [f for _, fs in all_f for f in fs]
     sc = scorecard(flat)
     print(_line())
     print_scorecard(sc)
+    _print_audit_delta(state, all_f, sc)
+    serial = sum(timings.values())
+    saved = max(0.0, serial - elapsed)
+    print(f"  {C('dim')}{len(ALL_AUDITS)} checks in {elapsed:.1f}s "
+          f"(≈{serial:.1f}s serial — parallel saved {saved:.1f}s){RESET}")
     state["last_audit"] = all_f
     state["last_score"] = sc
-    record_history(state, sc)
+    record_history(state, sc, all_f)
     print()
-    if confirm("save a report to your workdir?"):
+    print_subgrades(all_f)
+    fixes = _top_fixes(all_f)
+    if fixes:
+        print(f"\n  {C('hi')}TOP FIXES{RESET} {C('dim')}(press the number to apply now){RESET}")
+        for i, (area, f, hn, lbl, n) in enumerate(fixes, 1):
+            sev = f.get("sev", "")
+            scol = C("bad") if sev == "HIGH" else C("warn") if sev == "MED" else C("pu")
+            clears = f"  {C('dim')}(clears {n} findings){RESET}" if n > 1 else ""
+            print(f"    {C('cy')}[{i}]{RESET} {scol}{sev:<4}{RESET} {f.get('title', area)}"
+                  f"  {C('dim')}→ {lbl}{RESET}{clears}")
+    print()
+    if not _TTY:
+        return
+    if fixes:
+        prompt = f"apply fix [1-{len(fixes)}], s=save report, enter=return: "
+    else:
+        prompt = "s=save report, enter=return: "
+    ch = ask(f"  {C('dim')}{prompt}{RESET}").strip().lower()
+    if fixes and ch.isdigit() and 1 <= int(ch) <= len(fixes):
+        handler = globals().get(fixes[int(ch) - 1][2])
+        if callable(handler):
+            handler(state)          # does its own confirm + before/after + machine-change report
+        else:
+            print(f"  {C('warn')}that fix isn't available on this system.{RESET}")
+            ask(f"{C('dim')}enter…{RESET}")
+    elif ch == "s":
         path = write_report(state, all_f, sc)
         if path:
             print(f"{C('ok')}saved: {path}{RESET}")
             print(f"{C('dim')}  + .csv and a styled .html report alongside it{RESET}")
-    ask(f"{C('dim')}enter to return…{RESET}")
+        ask(f"{C('dim')}enter to return…{RESET}")
 
 
 # ---------------------------------------------------------------------------
@@ -3027,22 +3166,61 @@ def _history_file(state):
     return os.path.join(state["settings"].get("workdir", WORKDIR_DEFAULT), "score_history.json")
 
 
-def record_history(state, sc):
+def _load_history(state):
     try:
-        hist = []
-        try:
-            with open(_history_file(state)) as f:
-                hist = json.load(f)
-        except Exception:
-            pass
-        hist.append(dict(ts=datetime.now().isoformat(timespec="seconds"),
-                         grade=sc["grade"], score=sc["score"],
-                         highs=sc["highs"], meds=sc["meds"], lows=sc["lows"]))
+        with open(_history_file(state)) as f:
+            h = json.load(f)
+            return h if isinstance(h, list) else []
+    except Exception:
+        return []
+
+
+def record_history(state, sc, grouped=None):
+    try:
+        hist = _load_history(state)
+        entry = dict(ts=datetime.now().isoformat(timespec="seconds"),
+                     grade=sc["grade"], score=sc["score"],
+                     highs=sc["highs"], meds=sc["meds"], lows=sc["lows"])
+        if grouped is not None:                      # per-area points for deltas
+            entry["areas"] = {t: _area_points(fs) for t, fs in grouped}
+        hist.append(entry)
         hist = hist[-50:]
         with open(_history_file(state), "w") as f:
             json.dump(hist, f, indent=2)
     except Exception:
         pass
+
+
+def _print_audit_delta(state, grouped, sc):
+    """Show how this run compares to the previous recorded one: overall score +
+    grade trend, and which areas improved or regressed. Lower score = safer, so
+    a falling score is an improvement."""
+    hist = _load_history(state)
+    prev = hist[-1] if hist else None          # called BEFORE record_history, so this is the prior run
+    if not prev:
+        print(f"  {C('dim')}first recorded audit — no previous run to compare.{RESET}")
+        return
+    ds = sc["score"] - prev.get("score", sc["score"])
+    if ds < 0:
+        tag = f"{C('ok')}▼ improved {(-ds)} pts safer{RESET}"
+    elif ds > 0:
+        tag = f"{C('bad')}▲ worse by {ds} pts{RESET}"
+    else:
+        tag = f"{C('dim')}→ unchanged{RESET}"
+    pg = prev.get("grade", "?")
+    gtag = "" if pg == sc["grade"] else f"  {C('dim')}(grade {pg} → {sc['grade']}){RESET}"
+    print(f"  {C('hi')}vs last run:{RESET} {tag}{gtag}")
+    prev_areas = prev.get("areas") or {}
+    if prev_areas:
+        cur = {t: _area_points(fs) for t, fs in grouped}
+        improved = sorted(((prev_areas.get(t, 0) - cur[t], t) for t in cur
+                           if cur[t] < prev_areas.get(t, 0)), reverse=True)
+        worsened = sorted(((cur[t] - prev_areas.get(t, 0), t) for t in cur
+                           if cur[t] > prev_areas.get(t, 0)), reverse=True)
+        for d, t in worsened[:3]:
+            print(f"    {C('bad')}▲ {t} +{d}{RESET}")
+        for d, t in improved[:3]:
+            print(f"    {C('ok')}▼ {t} -{d}{RESET}")
 
 
 def do_history(state):
@@ -3836,18 +4014,17 @@ def scheduled_scan():
     settings = load_settings()
     caps = probe_capabilities()
     state = dict(settings=settings, caps=caps, changes=[])
-    grouped = [(t, fn(caps)) for t, fn in ALL_AUDITS]
+    grouped, _timings = run_all_audits(caps, parallel=True)
     flat = [f for _, fs in grouped for f in fs]
     sc = scorecard(flat)
     # compare to previous before recording
     prev = None
     try:
-        with open(_history_file(state)) as f:
-            h = json.load(f)
-            prev = h[-1]["score"] if h else None
+        h = _load_history(state)
+        prev = h[-1]["score"] if h else None
     except Exception:
         pass
-    record_history(state, sc)
+    record_history(state, sc, grouped)
     write_report(state, grouped, sc)
     if prev is not None and sc["score"] > prev:
         notify(state, "⚠ AEGIS: posture got worse",
