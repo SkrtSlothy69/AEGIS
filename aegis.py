@@ -179,6 +179,7 @@ ACTIVITY = {
     "0": "probe",                                                   # omniview (monitor rx + BLE scan emits)
     "cn": "silent", "al": "silent", "bc": "silent", "dl": "silent", "vz": "silent",  # read-only / canvas
     "kc": "silent", "ti": "silent", "tc": "silent", "bl": "probe",  # correlation / intel / threat center / baseline
+    "rc": "silent",  # detection-coverage / range check (read-only)
     "3": "probe", "4": "probe", "i": "probe",                      # BLE / ARP / port scan
     "5": "change", "6": "change", "7": "change", "d": "change",
     "n": "change", "8": "change", "9": "change", "e": "change",
@@ -4432,6 +4433,139 @@ def _load_attack_events(state):
     return out
 
 
+def _bus_path():
+    """Shared cross-panel activity bus (READ-ONLY here): real on-air actions
+    self-reported by the offensive tool (LANCUT). NEVER an AEGIS detection — it
+    is ground truth used only to score AEGIS's own detection coverage."""
+    return os.path.join(os.path.expanduser("~/.local/share/wifi-arsenal"),
+                        "activity.jsonl")
+
+
+def _load_friendly_activity(limit_secs=None):
+    """Self-reported offensive actions from the bus, oldest-first with epoch.
+    Honest: these are claims by your own tool, not AEGIS observations."""
+    out = []
+    try:
+        with open(_bus_path()) as f:
+            for ln in f:
+                ln = ln.strip()
+                if not ln:
+                    continue
+                try:
+                    e = json.loads(ln)
+                except Exception:
+                    continue
+                t = _ev_epoch(e)
+                if t is None:
+                    continue
+                e["_t"] = t
+                out.append(e)
+    except Exception:
+        pass
+    out.sort(key=lambda e: e["_t"])
+    if limit_secs:
+        cut = time.time() - float(limit_secs)
+        out = [e for e in out if e["_t"] >= cut]
+    return out
+
+
+_COVER_MAP = (  # (substring in self-reported action, AEGIS event-kind substrings)
+    ("deauth", ("deauth",)),
+    ("beacon", ("beacon",)),
+    ("pmkid", ("pmkid", "eapol")),
+    ("handshake", ("eapol", "pmkid")),
+    ("eapol", ("eapol",)),
+    ("karma", ("karma",)),
+    ("mana", ("karma",)),
+    ("evil", ("karma", "rogue")),
+)
+
+
+def _coverage_expected(action):
+    a = (action or "").lower()
+    for sub, kinds in _COVER_MAP:
+        if sub in a:
+            return kinds
+    return ()
+
+
+def _coverage_match(ev_t, kinds, aegis_events, window=180):
+    """Nearest AEGIS detection of a matching kind within +/- window of a
+    self-reported action, or None."""
+    best = None
+    kinds = kinds or ()
+    for e in (aegis_events or []):
+        k = (e.get("kind") or "").lower()
+        if not any(s in k for s in kinds):
+            continue
+        dt = abs(e.get("_t", 0) - ev_t)
+        if dt <= window and (best is None or dt < best[0]):
+            best = (dt, e)
+    return best[1] if best else None
+
+
+def _coverage_report(state, window=180):
+    """Score AEGIS's own detections against ground truth (LANCUT's self-reported
+    on-air actions). Reasons only over real logged events on both sides."""
+    friendly = _load_friendly_activity()
+    aegis = _load_attack_events(state)
+    rows = []
+    det = miss = nodet = 0
+    for f in friendly:
+        kinds = _coverage_expected(f.get("action"))
+        if not kinds:
+            status = "no-detector"; nodet += 1
+        elif _coverage_match(f.get("_t", 0), kinds, aegis, window):
+            status = "detected"; det += 1
+        else:
+            status = "missed"; miss += 1
+        rows.append(dict(ts=f.get("ts", ""), action=f.get("action", "?"),
+                         bssid=f.get("bssid", ""), channel=f.get("channel", ""),
+                         status=status))
+    scored = det + miss
+    cover = (det / scored * 100.0) if scored else None
+    return dict(rows=rows, friendly=len(friendly), aegis=len(aegis),
+                detected=det, missed=miss, nodetector=nodet, coverage=cover,
+                window=window)
+
+
+def do_coverage_check(state):
+    """Detection-coverage / range check: did AEGIS's on-air detectors catch what
+    your OWN LANCUT tool reported transmitting? Reads the shared activity bus as
+    ground truth. A MISS means no detector was listening then, not that one is
+    broken. Honest — scores only real logged events on both sides."""
+    r = _coverage_report(state)
+    print(f"\n  {C('hi')}DETECTION COVERAGE{RESET}  "
+          f"{C('dim')}(AEGIS detections vs your LANCUT's self-reported actions){RESET}\n")
+    if r["friendly"] == 0:
+        print(f"  {C('dim')}No self-reported offensive activity on the bus yet.{RESET}")
+        print(f"  {C('dim')}Run a transmitting LANCUT attack (it mirrors to{RESET}")
+        print(f"  {C('dim')}~/.local/share/wifi-arsenal/activity.jsonl), then check here.{RESET}")
+        if _TTY:
+            ask("enter…")
+        return
+    cov = r["coverage"]
+    covs = f"{cov:.0f}%" if cov is not None else "—"
+    print(f"  self-reported actions: {r['friendly']}   AEGIS events on file: {r['aegis']}")
+    print(f"  {C('ok')}detected {r['detected']}{RESET} · "
+          f"{C('bad')}missed {r['missed']}{RESET} · "
+          f"{C('dim')}no AEGIS detector {r['nodetector']}{RESET}   "
+          f"coverage {C('hi')}{covs}{RESET}\n")
+    labels = {"detected": (C('ok'), "✓ DETECTED"),
+              "missed": (C('bad'), "✗ MISSED  "),
+              "no-detector": (C('dim'), "– no det. ")}
+    for row in r["rows"][-20:]:
+        col, lab = labels[row["status"]]
+        tgt = f" {row['bssid']}" if row["bssid"] else ""
+        ch = f" ch{row['channel']}" if row["channel"] else ""
+        print(f"  {col}{lab}{RESET} {row['ts']}  {row['action']}{tgt}{ch}")
+    print(f"\n  {C('warn')}A MISS only means no AEGIS detector was listening on that")
+    print(f"  channel/time — not that detection is broken. Run OMNIVIEW or the")
+    print(f"  relevant watch pinned to the attack channel for a true test.{RESET}")
+    if _TTY:
+        ask("enter…")
+
+
 def correlate_attacks(events, window=600, co_window=180):
     """Cluster atomic attack events into incidents and recognize kill-chains.
 
@@ -6073,6 +6207,10 @@ FUNC_HELP = {
            "Records your box's normal fingerprint (listeners, critical-config hashes, persistence, gateway MAC, LAN devices) and reports exactly what changed — a new listening port, a tampered sudoers/ssh/hosts file, a fresh autostart, a swapped gateway MAC (MITM), or a new device.",
            "live reads (ss, ip neigh, file hashes) compared to ~/AEGIS/baseline.json; a gateway-MAC change is also fed to the kill-chain correlator.", "nothing",
            "catch the change the moment it happens — a sentinel, not a snapshot"),
+    "rc": ("Detection coverage",
+           "Range check / efficacy test: did AEGIS's on-air detectors actually catch what your OWN offensive tool (LANCUT) transmitted? Lists each self-reported action as DETECTED or MISSED and gives a coverage %.",
+           "reads the shared cross-panel bus (~/.local/share/wifi-arsenal/activity.jsonl) LANCUT self-reports to, and matches by kind+time against ~/AEGIS/attacks.jsonl. A MISS means no detector was listening then, not that it's broken; reasons only over real logged events on both sides.", "nothing",
+           "prove your defenses work against your own attacks — close the loop between the two panels"),
     "3": ("Unwanted-tracker sweep",
           "Scans for AirTags / Tile / SmartTags that are physically following you across several passes.",
           "Passive BLE scans via bluetoothctl, signature + RSSI-trend matching.",
@@ -8999,6 +9137,7 @@ MENU = [
     ("ti", "Attacker intelligence", "counter-recon dossier on who's attacking you ★", do_attacker_intel, True),
     ("tc", "Threat center", "one timeline: RF · LAN · host · physical threats ★", do_threat_center, True),
     ("bl", "Baseline drift", "what changed vs your box's normal fingerprint ★", do_baseline, True),
+    ("rc", "Detection coverage", "did AEGIS catch what your LANCUT actually sent? ★", do_coverage_check, True),
     ("3", "Unwanted-tracker sweep", "AirTag/Tile/SmartTag following you", do_tracker_sweep, True),
     ("4", "New-device check", "who's on my network", do_newdev, True),
     ("m", "Threat monitor (live)", "continuous who's-attacking feed ★", do_threat_monitor, True),
