@@ -51,6 +51,9 @@ CHANNELS_24 = tuple(range(1, 12))
 # and the matching LANCUT attacks — live here, so a 2.4-only sweep is deaf to them.
 CHANNELS_5 = (36, 40, 44, 48, 149, 153, 157, 161, 165)
 _HOP_CACHE = {}
+# The home THREATS feed is a LIVE view: an attack older than this (seconds) ages
+# out of it. History still lives in the full attack log / kill-chain views.
+_LIVE_FEED_WINDOW = 300
 
 # Diagnostics: set AEGIS_DEBUG=1 (log under the workdir) or AEGIS_DEBUG=/path/to.log
 # to record WHY a defensive `except` swallowed something. Off by default, never
@@ -2928,6 +2931,49 @@ def _hop_chan(iface, i):
     return chans[idx % len(chans)]
 
 
+class _ChannelHopper:
+    """Activity-biased channel hopper for the live RF detectors.
+
+    Two independent hoppers (the attacker's and ours) rarely sit on the same
+    channel at the same instant, so a blind round-robin across ~20 channels keeps
+    missing the attack. This sweeps every band the card supports, but once it hears
+    traffic on a channel (count_fn grows while parked there) it revisits those
+    'active' channels far more often — so it parks where the APs and the attack
+    actually are. All live: it only ever tunes real channels and reacts to real
+    frames; it never invents activity."""
+
+    def __init__(self, mon, stop_event, count_fn=None, dwell=0.55):
+        self.mon = mon
+        self.stop = stop_event
+        self.count_fn = count_fn
+        self.dwell = dwell
+        self.cur = None
+        self._active = []
+
+    def run(self):
+        full = list(_HOP_CACHE.get(self.mon) or [])
+        if not full:
+            _hop_chan(self.mon, 0)                     # populate the cache
+            full = list(_HOP_CACHE.get(self.mon) or CHANNELS_24)
+        i = 0
+        while not self.stop.is_set():
+            if self._active and i % 2 == 1:            # revisit a known-busy channel
+                ch = self._active[(i // 2) % len(self._active)]
+            else:                                      # keep sweeping to discover more
+                ch = full[i % len(full)]
+            self.cur = ch
+            run(["iw", "dev", self.mon, "set", "channel", str(ch)], timeout=3)
+            before = self.count_fn() if self.count_fn else 0
+            self.stop.wait(self.dwell)
+            try:
+                grew = self.count_fn and self.count_fn() > before
+            except Exception:
+                grew = False
+            if grew and ch not in self._active:
+                self._active.append(ch)
+            i += 1
+
+
 def _iface_channel(iface):
     rc, out, _ = run(["iw", "dev", iface, "info"], timeout=5)
     match = re.search(r"\bchannel\s+(\d+)", out) if rc == 0 else None
@@ -3882,8 +3928,8 @@ def do_beacon_flood(state):
     wifis, err = _wifi_gate(state)
     if not wifis:
         print(f"\n  {C('warn')}{err}{RESET}"); ask(f"\n{C('dim')}enter…{RESET}"); return
-    if not have("airodump-ng"):
-        print(f"\n  {C('bad')}airodump-ng not installed.{RESET}"); ask("enter…"); return
+    if not have("tshark"):
+        print(f"\n  {C('bad')}tshark not installed.{RESET}"); ask("enter…"); return
     if not _TTY:
         print("non-interactive: not run."); return
     iface = _pick_wifi(state, wifis)
@@ -6342,16 +6388,29 @@ def _vz_snapshot(state):
                 lan.append((nm[:14], ip, mac))
     except Exception:
         pass
-    # attack-log feed
+    # attack-log feed — only RECENT events, so the home reflects what is happening
+    # right now, not stale entries that linger in the log. (The home has no radio in
+    # monitor mode, so it can only surface what a capture screen logged recently;
+    # anything older than the live window ages out instead of sitting here forever.)
     feedrows = []
+    now_ts = time.time()
     try:
         with open(_attacklog_path(state)) as f:
-            for lnx in list(f)[-6:]:
+            for lnx in list(f)[-60:]:          # scan a tail, keep only fresh ones
                 lnx = lnx.strip()
-                if lnx:
-                    r = json.loads(lnx)
-                    feedrows.append((r.get("ts", "")[11:19], r.get("kind", "?"),
-                                     r.get("src", "?"), r.get("target", ""), r.get("essid", "")))
+                if not lnx:
+                    continue
+                r = json.loads(lnx)
+                ts = r.get("ts", "")
+                try:
+                    age = now_ts - datetime.fromisoformat(ts).timestamp()
+                except Exception:
+                    age = None
+                if age is None or age > _LIVE_FEED_WINDOW:
+                    continue
+                feedrows.append((ts[11:19], r.get("kind", "?"),
+                                 r.get("src", "?"), r.get("target", ""), r.get("essid", "")))
+            feedrows = feedrows[-6:]
     except Exception:
         pass
     # radar blips: live BLE RSSI (+ wifi if root), else empty -> honest DEMO
@@ -6519,7 +6578,7 @@ def _vzd_dashboard(cv, P, t, D):
         cv.text(32, 8+i, f"{proc[:12]:<12} → {nm[:20]}:{port}", P["dim"])
     cardy = 15; ch = cv.h-cardy-1; cw = (cv.w-6)//3
     cards = [("CONNECTIONS", P["acc"], [f"{p[:9]}→{n[:9]}" for p, n, _ in D["topc"][:3]] or ["(none)"]),
-             ("THREATS", P["bad"], [f"{k} {s[:10]}" for _, k, s, _, _ in D["feed"][:3]] or ["none logged"]),
+             ("THREATS", P["bad"], [f"{k} {s[:10]}" for _, k, s, _, _ in D["feed"][:3]] or ["quiet now"]),
              ("NETWORK", P["ok"], [f"{n}" for n, _, _ in D["lan"][:3]] or ["no LAN hosts"])]
     for i, (ti, ac, lines) in enumerate(cards):
         cx = 2+i*(cw+1); cv.panel(cx, cardy, cw, ch, P["pan"], ac, ti)
@@ -7102,13 +7161,8 @@ class _ThreatMonitorScreen(Screen):
                                  f"{tune.strip() or ('adapter reported channel ' + str(actual or '?'))}")
                 return
         else:
-            def hopper():
-                i = 0
-                while not self._hop.is_set():
-                    run(["iw", "dev", mon, "set", "channel",
-                         str(_hop_chan(mon, i))], timeout=3)
-                    i += 1; self._hop.wait(0.5)
-            threading.Thread(target=hopper, daemon=True).start()
+            self._hopper = _ChannelHopper(mon, self._hop, lambda: self._beacons)
+            threading.Thread(target=self._hopper.run, daemon=True).start()
         try:
             proc = subprocess.Popen(
                 ["tshark", "-n", "-l", "-i", mon,
@@ -7267,13 +7321,8 @@ class _DeauthWatchScreen(Screen):
                                  f"{tune.strip() or ('adapter reported channel ' + str(actual or '?'))}")
                 return
         else:
-            def hopper():
-                i = 0
-                while not self._hop.is_set():
-                    run(["iw", "dev", mon, "set", "channel",
-                         str(_hop_chan(mon, i))], timeout=3)
-                    i += 1; self._hop.wait(0.5)
-            threading.Thread(target=hopper, daemon=True).start()
+            self._hopper = _ChannelHopper(mon, self._hop, lambda: self._beacons)
+            threading.Thread(target=self._hopper.run, daemon=True).start()
         try:
             proc = subprocess.Popen(
                 ["tshark", "-n", "-l", "-i", mon,
@@ -7459,13 +7508,8 @@ class _EapolWatchScreen(Screen):
         import select as _sel
         mon = self.mon
 
-        def hopper():
-            i = 0
-            while not self._hop.is_set():
-                run(["iw", "dev", mon, "set", "channel",
-                     str(_hop_chan(mon, i))], timeout=3)
-                i += 1; self._hop.wait(0.5)
-        threading.Thread(target=hopper, daemon=True).start()
+        self._hopper = _ChannelHopper(mon, self._hop, lambda: self._beacons)
+        threading.Thread(target=self._hopper.run, daemon=True).start()
         try:
             proc = subprocess.Popen(
                 ["tshark", "-n", "-l", "-i", mon,
@@ -7637,13 +7681,8 @@ class _PmkidWatchScreen(Screen):
         import select as _sel
         mon = self.mon
 
-        def hopper():
-            i = 0
-            while not self._hop.is_set():
-                run(["iw", "dev", mon, "set", "channel",
-                     str(_hop_chan(mon, i))], timeout=3)
-                i += 1; self._hop.wait(0.5)
-        threading.Thread(target=hopper, daemon=True).start()
+        self._hopper = _ChannelHopper(mon, self._hop, lambda: self._beacons)
+        threading.Thread(target=self._hopper.run, daemon=True).start()
         # The PMKID lives in an RSN PMKID KDE; the exact field name differs by
         # tshark version (wlan.rsn.pmkid never existed — it killed the capture).
         # Request every known PMKID field this build accepts; a PMKID is seen if
@@ -7897,10 +7936,12 @@ class _BeaconMonitorScreen(Screen):
 
 
 class _BeaconFloodScreen(Screen):
-    """Live fake-AP-swarm detector on the engine. A background sampler streams
-    airodump's CSV once a second and accumulates the unique BSSIDs/SSIDs on the
-    air, tracking the new-AP-per-second rate; the UI shows a live count, a rate
-    sparkline, and a swarm verdict. Time-boxed; `+` extends, `q` stops early."""
+    """Live fake-AP-swarm detector on the engine. A tshark monitor capture streams
+    beacon frames; we accumulate the unique BSSIDs/SSIDs on the air and track the
+    new-AP-per-second rate. The activity-biased hopper parks on whatever channel is
+    loudest, so a flood pinned to one channel is caught fast. Everything is live —
+    each count is a beacon actually seen, nothing synthesized. Time-boxed; `+`
+    extends, `q` stops early."""
     name = "BEACON-FLOOD DETECTOR"
     help_lines = ("live unique-AP count on the air",
                   "a sudden swarm of new SSIDs = beacon flood",
@@ -7913,72 +7954,85 @@ class _BeaconFloodScreen(Screen):
         super().__init__(state, **kw)
         self.mon, self.iface = mon, iface
         self.secs = max(8, int(secs))
-        self.prefix = os.path.join(state["settings"]["workdir"], "aegis_bflood")
         self._lock = threading.Lock()
-        self._stop = threading.Event()
+        self._stop = threading.Event()        # capture + sampler stop
+        self._hop = threading.Event()         # hopper stop
         self._proc = None
         self._started = time.monotonic()
         self._bssids = set()
         self._essids = set()
+        self._beacons = 0          # beacon frames seen (hopper activity signal)
         self._series = []          # (elapsed, cumulative unique AP count)
         self._rate = 0
         self._peak = 0
         self._err = ""
         self._notified = False
+        self._cap = threading.Thread(target=self._capture, daemon=True)
         self._sampler = threading.Thread(target=self._run_sampler, daemon=True)
 
     def on_start(self):
-        import glob
-        for f in glob.glob(self.prefix + "*"):
-            try:
-                os.remove(f)
-            except Exception:
-                pass
-        try:
-            self._proc = subprocess.Popen(
-                ["airodump-ng", "--write-interval", "1", "-w", self.prefix,
-                 "--output-format", "csv", self.mon],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except Exception as e:
-            with self._lock:
-                self._err = f"airodump failed to start: {e}"
-            return
+        self._hopper = _ChannelHopper(self.mon, self._hop, lambda: self._beacons)
+        threading.Thread(target=self._hopper.run, daemon=True).start()
+        self._cap.start()
         self._sampler.start()
 
     def on_stop(self):
-        import glob
-        self._stop.set()
-        if self._proc and self._proc.poll() is None:
+        self._stop.set(); self._hop.set()
+        p = self._proc
+        if p and p.poll() is None:
             try:
-                self._proc.terminate()
+                p.terminate(); p.wait(timeout=3)
             except Exception:
-                pass
+                try:
+                    p.kill()
+                except Exception:
+                    pass
         _stop_monitor(self.iface)
-        for f in glob.glob(self.prefix + "*"):
-            try:
-                os.remove(f)
-            except Exception:
-                pass
 
     def _flood(self):
         return len(self._bssids) > 80 or self._peak >= 25
 
+    def _capture(self):
+        import select as _sel
+        try:
+            proc = subprocess.Popen(
+                ["tshark", "-n", "-l", "-i", self.mon,
+                 "-Y", "wlan.fc.type_subtype==0x08",      # beacon frames
+                 "-T", "fields", "-e", "wlan.bssid", "-e", "wlan.ssid"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+        except Exception as e:
+            with self._lock:
+                self._err = f"tshark failed to start: {e}"
+            return
+        self._proc = proc
+        buf = b""
+        while not self._stop.is_set():
+            readable, _, _ = _sel.select([proc.stdout], [], [], 1)
+            if readable:
+                chunk = os.read(proc.stdout.fileno(), 65536)
+                buf += chunk
+                lines = buf.split(b"\n"); buf = lines.pop()
+                with self._lock:
+                    for rl in lines:
+                        parts = (rl.decode("utf-8", "replace").rstrip("\n").split("\t")
+                                 + ["", ""])[:2]
+                        bssid, ssid = parts[0].strip(), parts[1].strip()
+                        if bssid:
+                            self._bssids.add(bssid)
+                            self._beacons += 1
+                        if ssid:
+                            self._essids.add(ssid)
+            if proc.poll() is not None:
+                raw = proc.stderr.read() if proc.stderr else b""
+                with self._lock:
+                    self._err = _clean_capture_err(raw, proc.returncode)
+                break
+
     def _run_sampler(self):
         last = 0
         while not self._stop.is_set():
-            try:
-                aps, _clients = _parse_airodump_text(read_text(self.prefix + "-01.csv"))
-            except Exception as e:
-                _dbg(f"beacon-flood sampler: {e}"); aps = []
             fire = False
             with self._lock:
-                for a in aps:
-                    b = a.get("bssid")
-                    if b:
-                        self._bssids.add(b)
-                    es = a.get("essid")
-                    if es:
-                        self._essids.add(es)
                 cum = len(self._bssids)
                 self._rate = max(0, cum - last); last = cum
                 if self._rate > self._peak:
@@ -8108,13 +8162,8 @@ class _KarmaScreen(Screen):
         import select as _sel
         mon = self.mon
 
-        def hopper():
-            i = 0
-            while not self._hop.is_set():
-                run(["iw", "dev", mon, "set", "channel",
-                     str(_hop_chan(mon, i))], timeout=3)
-                i += 1; self._hop.wait(0.75)
-        threading.Thread(target=hopper, daemon=True).start()
+        self._hopper = _ChannelHopper(mon, self._hop, lambda: self._beacons, dwell=0.75)
+        threading.Thread(target=self._hopper.run, daemon=True).start()
         try:
             proc = subprocess.Popen(
                 ["tshark", "-n", "-l", "-i", mon,
@@ -9208,8 +9257,8 @@ def _vz_home_right(cv, P, D, x0, t):
         cv.text(x0+2, 12+i, f"{proc[:11]:<11} → {nm[:w-20]}:{port}", P["dim"])
     # threat feed
     fy = 17; fh = cv.h-fy-2
-    cv.panel(x0, fy, w, fh, P["pan"], P["bad"], "THREATS · attack log + LAN")
-    rows = D["feed"] or [(("--:--:--"), "idle", "no attacks recorded", "", "")]
+    cv.panel(x0, fy, w, fh, P["pan"], P["bad"], "THREATS · live (last 5 min) + LAN")
+    rows = D["feed"] or [(("--:--:--"), "idle", "quiet — no live threats", "", "")]
     for i, (ts, kind, who, tgt, ess) in enumerate(rows[:max(1, (fh-2))//1][:4]):
         col = P["bad"] if kind in ("deauth", "C2 port", "evil-twin") else P["dim"]
         cv.text(x0+2, fy+2+i, f"{ts} {kind:<9}{who[:w-22]}", col)
