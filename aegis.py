@@ -9123,6 +9123,9 @@ def do_home_canvas(state):
         filtering = False    # True while typing into the filter
         pending = ""         # first letter of a possible two-char key
         pending_t = 0.0      # when that letter was pressed (monotonic)
+        vdir = 0             # last vertical direction (+1 down / -1 up)
+        vstreak = 0          # consecutive same-direction moves (for acceleration)
+        vlast_t = 0.0        # when the last vertical move happened (monotonic)
         while True:
             D = snap.latest() or _vz_loading_snapshot()
             # filtered view of the command list ("/" to filter by name/key/note)
@@ -9253,10 +9256,17 @@ def do_home_canvas(state):
                 pending = ""
             if k == '/':
                 filtering = True; filt = ""; cursor = 0; full = True
-            elif k == 'UP':
-                cursor = (cursor-1) % nview
-            elif k == 'DOWN':
-                cursor = (cursor+1) % nview
+            elif k in ('UP', 'DOWN'):
+                d = -1 if k == 'UP' else 1
+                # held-key acceleration: tap = 1 step, hold ramps up to 5/step so
+                # a long list flies by without changing OS key-repeat settings.
+                if d == vdir and (now_m - vlast_t) < 0.16:
+                    vstreak += 1
+                else:
+                    vstreak = 0
+                vdir = d; vlast_t = now_m
+                step = 1 + min(vstreak // 3, 4)
+                cursor = (cursor + d * step) % nview
             elif k == 'LEFT':
                 pi = (pi-1) % len(VZ_PALETTES); state["settings"]["vz_palette"] = VZ_PALETTES[pi]
             elif k == 'RIGHT':
