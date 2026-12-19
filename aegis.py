@@ -171,7 +171,7 @@ ACTIVITY = {
     "v": "silent", "y": "silent", "t": "silent",                   # read-only / advisory
     "0": "probe",                                                   # omniview (monitor rx + BLE scan emits)
     "cn": "silent", "al": "silent", "bc": "silent", "dl": "silent", "vz": "silent",  # read-only / canvas
-    "kc": "silent", "ti": "silent", "bl": "probe",                  # correlation / intel over log / baseline fingerprint
+    "kc": "silent", "ti": "silent", "tc": "silent", "bl": "probe",  # correlation / intel / threat center / baseline
     "3": "probe", "4": "probe", "i": "probe",                      # BLE / ARP / port scan
     "5": "change", "6": "change", "7": "change", "d": "change",
     "n": "change", "8": "change", "9": "change", "e": "change",
@@ -1521,6 +1521,9 @@ def do_tracker_sweep(state):
         if multi:
             print(f"\n  {C('bad')}{BOLD}STALKER SIGNAL: {len(multi)} tracker(s) seen across 3+ days.{RESET}")
             notify(state, "⚠ AEGIS: recurring tracker", f"{len(multi)} tracker(s) following you across days", urgent=True)
+            for m in multi:                     # feed the unified threat log / attacker intel
+                _log_attack(state, "ble_stalker", src=m, target="YOU (physical)",
+                            detail=f"tracker seen across {len(prior_days.get(m, set()) | {today})} days")
         print(f"\n  {C('dim')}'verify' = signature match; confirm by moving away and re-scanning.{RESET}")
     else:
         print(f"  {C('ok')}No persistent known-tracker signatures detected this sweep.{RESET}")
@@ -2502,6 +2505,9 @@ def do_login_monitor(state):
             for (user, ip), n in sorted(offenders.items(), key=lambda x: -x[1])[:10]:
                 sev = C("bad") if n >= 5 else C("warn")
                 print(f"    {sev}{n:>4}×{RESET}  user {C('hi')}{user}{RESET} from {C('txt')}{ip}{RESET}")
+                if n >= 5:                      # feed the unified threat log / attacker intel
+                    _log_attack(state, "ssh_bruteforce", src=ip, target="YOU (sshd)",
+                                detail=f"{n} failed logins as '{user}'")
             total = sum(offenders.values())
             if total >= 10:
                 notify(state, "⚠ AEGIS: SSH brute-force", f"{total} failed logins from {len(offenders)} sources")
@@ -3891,6 +3897,8 @@ def _connections_collect(state):
             notify(state, "☠ AEGIS: suspicious connection",
                    f"{pr} → {wh}:{po} ({_SUSP_PORTS.get(po,'')})", urgent=True)
             notified.add((pr, po))
+            _log_attack(state, "c2", src=pr, target=f"{wh}:{po}",   # unified threat log
+                        detail=f"{_SUSP_PORTS.get(po,'suspicious')} port — outbound C2/backdoor")
     for pr, wh, po in newhits:
         if (pr, wh) not in notified:
             notify(state, "◆ AEGIS: new outbound connection", f"{pr} → {wh}:{po}")
@@ -4029,6 +4037,8 @@ def do_attack_log(state):
 _AIR_KINDS = {"deauth", "disassoc", "eapol", "karma", "beacon", "beacon_flood",
               "probe", "rogue_ap", "evil_twin", "pmkid"}
 _LAN_KINDS = {"arp", "dhcp"}
+# host-side / physical threats now also feed the unified log + attacker intel
+_HOST_KINDS = {"ssh_bruteforce", "c2", "exfil", "usb_insert", "ble_stalker"}
 
 KILLCHAINS = [
     dict(id="handshake_capture", name="Handshake capture-to-crack",
@@ -4063,6 +4073,8 @@ def _ev_domain(kind):
         return "lan"
     if kind in _AIR_KINDS:
         return "air"
+    if kind in _HOST_KINDS:
+        return "host"
     return "other"
 
 
@@ -4320,10 +4332,20 @@ def do_killchain(state):
 _ATK_COUNTER = {
     "deauth": "WPA3-SAE + PMF (802.11w) makes deauth impossible; else change channel / relocate / go dark [e].",
     "eapol":  "WPA3-SAE has no capturable 4-way handshake; a long random passphrase defeats any offline crack.",
+    "pmkid":  "PMKID needs WPA2-PSK; move to WPA3-SAE / enable PMF, and use a long random passphrase.",
     "karma":  "disable auto-join & 'ask to join'; verify your AP's BSSID; a KARMA box answers every probe — don't trust the SSID alone.",
     "arp":    "static ARP for the gateway, or DHCP snooping / dynamic ARP inspection on the switch; watch [g]/[bl] for MAC swaps.",
     "dhcp":   "lock DHCP to the real server (snooping), or pin your IP/gateway statically; a rogue server is a full LAN takeover attempt.",
+    "ssh_bruteforce": "key-only SSH (disable password auth), fail2ban to auto-ban, and firewall the port to known IPs.",
+    "c2":     "kill the process, block the port/host at the firewall ([7]), then hunt persistence ([bl] baseline drift) — this is an active backdoor/exfil channel.",
+    "exfil":  "kill the process and block the destination; investigate what data it was sending; check persistence with [bl].",
+    "usb_insert": "if you didn't plug it in, remove it — treat as BadUSB / evil-maid; lock the screen when away and consider USBGuard.",
+    "ble_stalker": "a tracker is following you across days — locate and remove it; it is physical surveillance, not a network attack.",
 }
+
+# worst-technique priority (most severe first) for the per-attacker counter pick
+_COUNTER_PRIORITY = ("c2", "exfil", "eapol", "pmkid", "ssh_bruteforce", "karma",
+                     "dhcp", "arp", "usb_insert", "ble_stalker", "deauth")
 
 
 def _fingerprint_technique(p):
@@ -4331,12 +4353,22 @@ def _fingerprint_technique(p):
     a behavioural best-guess, not fingerprint certainty."""
     k = (p if isinstance(p, dict) else {}).get("kinds", {}) or {}
     has = lambda *x: all(kk in k for kk in x)
+    if "c2" in k or "exfil" in k:
+        return "active backdoor / C2 channel (reverse shell / implant beaconing out)"
     if has("deauth", "eapol"):
         return "handshake-capture kit (deauth → EAPOL grab: aircrack-ng / hcxdumptool)"
     if has("karma", "deauth"):
         return "evil-twin lure (deauth to push clients onto a cloned AP: wifiphisher / airgeddon)"
     if has("arp", "dhcp"):
         return "LAN MITM suite (ARP + rogue DHCP: bettercap / ettercap)"
+    if "pmkid" in k:
+        return "clientless PMKID harvester (hcxdumptool — no clients needed)"
+    if "ssh_bruteforce" in k:
+        return "SSH brute-force (hydra / medusa / patator password spraying)"
+    if "usb_insert" in k:
+        return "physical / evil-maid access (unknown USB device inserted — possible BadUSB)"
+    if "ble_stalker" in k:
+        return "physical surveillance (a BLE tracker following you across days)"
     if "karma" in k:
         return "rogue-AP auto-responder (MANA / hostapd-mana / airbase-ng)"
     if "eapol" in k:
@@ -4359,7 +4391,9 @@ def _attacker_threat(p):
     score += 15 * max(0, len(p.get("days", set())) - 1)  # came back on N days = targeted
     if p.get("hit_you"):
         score += 25
-    sev = {"eapol": 15, "karma": 15, "dhcp": 12, "arp": 10, "deauth": 8}
+    sev = {"c2": 20, "exfil": 20, "eapol": 15, "pmkid": 15, "karma": 15,
+           "ssh_bruteforce": 13, "dhcp": 12, "arp": 10, "usb_insert": 10,
+           "deauth": 8, "ble_stalker": 8}
     score += max((sev.get(kk, 0) for kk in k), default=0)
     if len(k) >= 2:                                       # multi-stage = a real operator
         score += 15
@@ -4386,7 +4420,7 @@ def _signal_trend(powers):
 def _attacker_counter(p):
     """The single most relevant counter for this attacker's worst technique."""
     k = (p if isinstance(p, dict) else {}).get("kinds", {}) or {}
-    for kind in ("eapol", "karma", "dhcp", "arp", "deauth"):
+    for kind in _COUNTER_PRIORITY:
         if kind in k:
             return _ATK_COUNTER[kind]
     return "monitor with OMNIVIEW [0] / threat monitor [m]; harden posture with a full audit [1]."
@@ -4516,11 +4550,101 @@ def do_attacker_intel(state):
     _attacker_intel_print(_attacker_intel_collect(state))
     if not _TTY:
         return
-    ch = ask(f"\n  {C('dim')}[a]=raw attack log · [k]=kill-chain · enter=back: {RESET}").strip().lower()
+    ch = ask(f"\n  {C('dim')}[a]=raw attack log · [k]=kill-chain · [t]=threat center · enter=back: {RESET}").strip().lower()
     if ch == "a":
         do_attack_log(state)
     elif ch == "k":
         do_killchain(state)
+    elif ch == "t":
+        do_threat_center(state)
+
+
+# ---------------------------------------------------------------------------
+# THREAT CENTER — one timeline of EVERY hostile thing (RF + LAN + host + physical)
+# ---------------------------------------------------------------------------
+_KIND_CAT = {
+    "deauth": "RF", "disassoc": "RF", "eapol": "RF", "karma": "RF",
+    "beacon_flood": "RF", "probe": "RF", "rogue_ap": "RF", "evil_twin": "RF",
+    "pmkid": "RF", "beacon": "RF",
+    "arp": "LAN", "dhcp": "LAN",
+    "c2": "HOST", "exfil": "HOST", "ssh_bruteforce": "HOST",
+    "usb_insert": "PHYS", "ble_stalker": "PHYS",
+}
+_KIND_LABEL = {
+    "deauth": "deauth flood", "disassoc": "disassoc", "eapol": "handshake grab",
+    "karma": "KARMA/MANA", "beacon_flood": "beacon flood", "beacon": "beacon",
+    "pmkid": "PMKID harvest", "rogue_ap": "rogue AP", "evil_twin": "evil twin",
+    "probe": "probe leak", "arp": "ARP spoof", "dhcp": "rogue DHCP",
+    "c2": "C2 / backdoor", "exfil": "exfil", "ssh_bruteforce": "SSH brute-force",
+    "usb_insert": "USB insert", "ble_stalker": "BLE stalker",
+}
+_CAT_ORDER = [("RF", "RF / WiFi airspace", "bad"), ("LAN", "LAN / wire", "warn"),
+              ("HOST", "Host / network", "bad"), ("PHYS", "Physical / proximity", "warn")]
+_CAT_COL = {c: col for c, _, col in _CAT_ORDER}
+
+
+def _threat_center_collect(state):
+    events = _load_attack_events(state)
+    incidents = correlate_attacks(events)
+    cats = {c: dict(n=0, kinds={}, last=None) for c, _, _ in _CAT_ORDER}
+    for e in events:
+        cat = _KIND_CAT.get(e.get("kind", ""), "HOST")
+        c = cats.setdefault(cat, dict(n=0, kinds={}, last=None))
+        c["n"] += 1
+        c["kinds"][e.get("kind", "?")] = c["kinds"].get(e.get("kind", "?"), 0) + 1
+        t = e.get("_t")
+        if t is not None and (c["last"] is None or t > c["last"]):
+            c["last"] = t
+    recent = sorted(events, key=lambda e: e.get("_t") or 0, reverse=True)[:14]
+    confirmed = sum(1 for i in incidents if i.get("verdict") == "CONFIRMED")
+    return dict(events=events, n=len(events), cats=cats, recent=recent,
+                incidents=len(incidents), confirmed=confirmed)
+
+
+def _threat_center_print(D):
+    D = D or {}
+    if not D.get("n"):
+        print(f"\n  {C('ok')}No threats recorded — nothing hostile logged yet.{RESET}")
+        print(f"  {C('dim')}Every detector (RF, LAN, host, physical) now feeds this one timeline.{RESET}")
+        return
+    print(f"\n  {C('hi')}{D['n']} threat event(s){RESET} · "
+          f"{C('bad')}{D['confirmed']} confirmed attack chain(s){RESET} "
+          f"{C('dim')}of {D['incidents']} incident(s){RESET}\n")
+    for cat, label, col in _CAT_ORDER:
+        c = D["cats"].get(cat) or {}
+        if not c.get("n"):
+            print(f"  {C('dim')}○ {label:<22} quiet{RESET}")
+            continue
+        kinds = ", ".join(f"{_KIND_LABEL.get(k, k)}×{v}"
+                          for k, v in sorted(c["kinds"].items(), key=lambda x: -x[1])[:4])
+        print(f"  {C(col)}▸ {label:<22}{RESET} {C('txt')}{c['n']} event(s){RESET} "
+              f"{C('dim')}· last {_rel_age(c['last'])} · {kinds}{RESET}")
+    print(f"\n  {C('hi')}recent timeline{RESET} {C('dim')}(newest first){RESET}")
+    for e in D["recent"]:
+        kind = e.get("kind", "?")
+        cat = _KIND_CAT.get(kind, "HOST")
+        col = C(_CAT_COL.get(cat, "dim"))
+        src = e.get("src") or e.get("bssid") or "?"
+        tgt = e.get("target") or ""
+        arrow = f" ━▶ {tgt}" if tgt else ""
+        print(f"    {col}{cat:<4}{RESET} {C('dim')}{_rel_age(e.get('_t')):>8}{RESET}  "
+              f"{C('txt')}{_KIND_LABEL.get(kind, kind)}{RESET}  "
+              f"{C('dim')}{src}{arrow}{RESET}")
+
+
+def do_threat_center(state):
+    clear(); banner()
+    _bar("THREAT CENTER", "every hostile event — RF · LAN · host · physical", accent="bad")
+    _threat_center_print(_threat_center_collect(state))
+    if not _TTY:
+        return
+    ch = ask(f"\n  {C('dim')}[i]=attacker intel · [k]=kill-chain · [a]=raw log · enter=back: {RESET}").strip().lower()
+    if ch == "i":
+        do_attacker_intel(state)
+    elif ch == "k":
+        do_killchain(state)
+    elif ch == "a":
+        do_attack_log(state)
 
 
 # ---------------------------------------------------------------------------
@@ -5131,6 +5255,8 @@ def do_usb_watch(state):
         tag = f"{C('bad')} ⟵ NEW since last check" if isnew else ""
         if isnew:
             newcount += 1
+            _log_attack(state, "usb_insert", src=vid, src_vendor=(name or "unknown"),
+                        target="YOU (host)", detail=f"new USB device: {name or vid}")
         print(f"  {C('dim')}{vid}{RESET}  {C('txt')}{name or '(unnamed)'}{RESET}{tag}{RESET}")
     gone = [d for d in old if d not in set(devs)]
     if old and newcount:
@@ -5526,6 +5652,10 @@ FUNC_HELP = {
            "Counter-recon: fuses every logged detection into a per-adversary dossier — identity (MAC/vendor or a spoof bucket), activity timeline, whether they singled YOU out, how many days they keep coming back, the toolkit inferred from their behaviour, a signal/approach read when dBm was recorded, a threat score, and the exact counter.",
            "aggregates ~/AEGIS/attacks.jsonl worst-first; groups a MAC-rotating attacker into a per-BSSID spoof bucket; reasons only over real logged events.", "nothing",
            "know the ATTACKER, not just the attack — persistent/targeted vs drive-by, their kit, and whether they're getting closer"),
+    "tc": ("Threat center",
+           "One unified timeline of every hostile event AEGIS has recorded, across all four domains — RF/WiFi (deauth, handshake grab, KARMA, PMKID…), LAN (ARP/DHCP), host/network (C2/backdoor, SSH brute-force), and physical (USB insert, BLE stalker) — with per-domain counts and confirmed attack chains.",
+           "reads the unified ~/AEGIS/attacks.jsonl that every detector now feeds; categorizes by kind and correlates incidents.", "nothing",
+           "the single place to see EVERYTHING attacking you — not just WiFi"),
     "bl": ("Baseline drift",
            "Records your box's normal fingerprint (listeners, critical-config hashes, persistence, gateway MAC, LAN devices) and reports exactly what changed — a new listening port, a tampered sudoers/ssh/hosts file, a fresh autostart, a swapped gateway MAC (MITM), or a new device.",
            "live reads (ss, ip neigh, file hashes) compared to ~/AEGIS/baseline.json; a gateway-MAC change is also fed to the kill-chain correlator.", "nothing",
@@ -8128,6 +8258,7 @@ MENU = [
     ("al", "Attack log", "who attacked you & when (history)", do_attack_log, True),
     ("kc", "Kill-chain correlation", "fuse detections → live attack playbooks ★", do_killchain, True),
     ("ti", "Attacker intelligence", "counter-recon dossier on who's attacking you ★", do_attacker_intel, True),
+    ("tc", "Threat center", "one timeline: RF · LAN · host · physical threats ★", do_threat_center, True),
     ("bl", "Baseline drift", "what changed vs your box's normal fingerprint ★", do_baseline, True),
     ("3", "Unwanted-tracker sweep", "AirTag/Tile/SmartTag following you", do_tracker_sweep, True),
     ("4", "New-device check", "who's on my network", do_newdev, True),
