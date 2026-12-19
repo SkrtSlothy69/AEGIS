@@ -6597,7 +6597,14 @@ def _vz_readkey(timeout):
     ch = sys.stdin.read(1)
     if ch == '\x1b':
         seq = ''
-        while _s.select([sys.stdin], [], [], 0.0008)[0]:
+        # Wait a touch longer for the rest of an escape sequence than before: the
+        # 3 bytes of an arrow (ESC [ A) can be delivered a few ms apart (SSH, a
+        # busy box), and too tight a window split them — the arrow was then misread
+        # as a bare ESC and ignored, which felt laggy / skipped. 25 ms is still
+        # imperceptible for a real lone ESC press.
+        first = True
+        while _s.select([sys.stdin], [], [], 0.05 if first else 0.025)[0]:
+            first = False
             c = sys.stdin.read(1)
             seq += c
             # stop on the sequence's final byte, but never on the leading
