@@ -6644,6 +6644,66 @@ def _vz_readkey(timeout):
     return ch
 
 
+_TSHARK_FIELDS = None
+
+
+def _tshark_fieldset():
+    """The set of display-filter field names this tshark build knows (cached).
+    Empty if it can't be read, so callers fail OPEN rather than dropping fields."""
+    global _TSHARK_FIELDS
+    if _TSHARK_FIELDS is None:
+        s = set()
+        try:
+            rc, o, _e = run(["tshark", "-G", "fields"], timeout=25)
+            for line in o.splitlines():
+                p = line.split("\t")
+                if len(p) >= 3 and p[0] == "F":
+                    s.add(p[2])
+        except Exception:
+            pass
+        _TSHARK_FIELDS = s
+    return _TSHARK_FIELDS
+
+
+def _tshark_keep_fields(cands):
+    """Subset of candidate -e field names this tshark accepts. A bogus field name
+    makes tshark exit with 'Some fields aren't valid' and capture nothing, so we
+    never pass one it doesn't know. If the field list is unavailable, keep all."""
+    cands = cands or []
+    known = _tshark_fieldset()
+    if not known:
+        return list(cands)
+    return [c for c in cands if c in known]
+
+
+# stderr lines tshark/dumpcap print that are NOT errors — most importantly the
+# standard "Running as user root … could be dangerous" warning, which was being
+# shown as a fatal CAPTURE ERROR.
+_BENIGN_CAP_LINES = ("running as user", "could be dangerous", "capturing on",
+                     "packets captured", "packets dropped", "packets received")
+
+
+def _clean_capture_err(raw, returncode=None):
+    """Turn a capture tool's stderr into a real error message, or '' if it only
+    contains benign warnings. Never reports the root warning as a failure."""
+    if isinstance(raw, (bytes, bytearray)):
+        raw = raw.decode("utf-8", "replace")
+    real = []
+    for ln in (raw or "").splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        low = s.lower()
+        if any(b in low for b in _BENIGN_CAP_LINES):
+            continue
+        real.append(s)
+    if real:
+        return " ".join(real)
+    if returncode not in (0, None):
+        return f"capture tool exited {returncode}"
+    return ""
+
+
 def active_palette(state):
     """The one truecolor palette every screen draws with, taken from settings so
     the whole panel matches the home console. Returns (name, palette dict)."""
@@ -7018,9 +7078,9 @@ class _ThreatMonitorScreen(Screen):
                         notify(self.state, "⚠ AEGIS: deauth activity detected",
                                f"{source} → {dest} on {bssid or 'unknown AP'}", urgent=True)
             if proc.poll() is not None:
-                err = (proc.stderr.read() if proc.stderr else b"").decode("utf-8", "replace").strip()
+                raw = proc.stderr.read() if proc.stderr else b""
                 with self._lock:
-                    self._err = err or f"tshark exited {proc.returncode}"
+                    self._err = _clean_capture_err(raw, proc.returncode)
                 break
 
     def data(self):
@@ -7187,9 +7247,9 @@ class _DeauthWatchScreen(Screen):
                     notify(self.state, "⚠ AEGIS: deauth attack!",
                            f"{self._total} frames — top source {top}", urgent=True)
             if proc.poll() is not None:
-                err = (proc.stderr.read() if proc.stderr else b"").decode("utf-8", "replace").strip()
+                raw = proc.stderr.read() if proc.stderr else b""
                 with self._lock:
-                    self._err = err or f"tshark exited {proc.returncode}"
+                    self._err = _clean_capture_err(raw, proc.returncode)
                 break
 
     def _next_key(self):                      # auto-close when the window elapses
@@ -7376,9 +7436,9 @@ class _EapolWatchScreen(Screen):
                     notify(self.state, "⚠ AEGIS: handshake capture",
                            f"{e_} EAPOL + {d_} deauth frames", urgent=True)
             if proc.poll() is not None:
-                err = (proc.stderr.read() if proc.stderr else b"").decode("utf-8", "replace").strip()
+                raw = proc.stderr.read() if proc.stderr else b""
                 with self._lock:
-                    self._err = err or f"tshark exited {proc.returncode}"
+                    self._err = _clean_capture_err(raw, proc.returncode)
                 break
 
     def _next_key(self):
@@ -7510,14 +7570,24 @@ class _PmkidWatchScreen(Screen):
                      str(CHANNELS_24[i % len(CHANNELS_24)])], timeout=3)
                 i += 1; self._hop.wait(0.5)
         threading.Thread(target=hopper, daemon=True).start()
+        # The PMKID lives in an RSN PMKID KDE; the exact field name differs by
+        # tshark version (wlan.rsn.pmkid never existed — it killed the capture).
+        # Request every known PMKID field this build accepts; a PMKID is seen if
+        # any of them is populated.
+        pmk_fields = _tshark_keep_fields(
+            ["wlan.rsn.pmkid.list", "wlan.rsn.ie.pmkid", "wlan.pmkid.akms"])
+        base_e = ["wlan.fc.type_subtype", "wlan.sa", "wlan.bssid", "eapol.type"]
+        ecols = base_e + pmk_fields
+        ncol = len(ecols)
+        cmd = ["tshark", "-n", "-l", "-i", mon,
+               "-Y", "wlan.fc.type_subtype==0x00 || wlan.fc.type_subtype==0x02 || "
+                     "wlan.fc.type_subtype==0x0b || eapol || wlan.fc.type_subtype==0x08",
+               "-T", "fields"]
+        for e in ecols:
+            cmd += ["-e", e]
         try:
             proc = subprocess.Popen(
-                ["tshark", "-n", "-l", "-i", mon,
-                 "-Y", "wlan.fc.type_subtype==0x00 || wlan.fc.type_subtype==0x02 || "
-                       "wlan.fc.type_subtype==0x0b || eapol || wlan.fc.type_subtype==0x08",
-                 "-T", "fields", "-e", "wlan.fc.type_subtype", "-e", "wlan.sa",
-                 "-e", "wlan.bssid", "-e", "eapol.type", "-e", "wlan.rsn.pmkid"],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
         except Exception as e:
             with self._lock:
                 self._err = f"tshark failed to start: {e}"
@@ -7532,9 +7602,11 @@ class _PmkidWatchScreen(Screen):
                 lines = buf.split(b"\n"); buf = lines.pop()
                 fire = 0
                 for rl in lines:
-                    parts = (rl.decode("utf-8", "replace").rstrip("\n").split("\t")
-                             + ["", "", "", "", ""])[:5]
-                    sub, sa, bssid, etype, pmkid = (p.strip() for p in parts)
+                    cols = (rl.decode("utf-8", "replace").rstrip("\n").split("\t")
+                            + [""] * ncol)[:ncol]
+                    cols = [c.strip() for c in cols]
+                    sub, sa, bssid, etype = cols[0], cols[1], cols[2], cols[3]
+                    pmkid = any(cols[4:])          # any PMKID field populated
                     h = sub.lower().replace("0x", "").lstrip("0") or "0"
                     with self._lock:
                         if h == "8":                      # beacon → radio sanity
@@ -7547,7 +7619,7 @@ class _PmkidWatchScreen(Screen):
                             st["assoc"] += 1
                             if bssid:
                                 st["aps"].add(bssid)
-                        if pmkid or (etype and pmkid):    # M1 carrying a PMKID
+                        if pmkid:                          # M1 carrying a PMKID
                             self._pmkids += 1
                             st = self._stations.setdefault(
                                 sa or "(unknown)", dict(assoc=0, aps=set(), pmkids=0))
@@ -7558,9 +7630,9 @@ class _PmkidWatchScreen(Screen):
                     notify(self.state, "⚠ AEGIS: PMKID harvest",
                            "a station is soliciting PMKIDs from multiple APs", urgent=True)
             if proc.poll() is not None:
-                err = (proc.stderr.read() if proc.stderr else b"").decode("utf-8", "replace").strip()
+                raw = proc.stderr.read() if proc.stderr else b""
                 with self._lock:
-                    self._err = err or f"tshark exited {proc.returncode}"
+                    self._err = _clean_capture_err(raw, proc.returncode)
                 break
 
     def _next_key(self):
@@ -8006,9 +8078,9 @@ class _KarmaScreen(Screen):
                     notify(self.state, "⚠ AEGIS: karma/evil-twin AP",
                            f"{n} AP(s) impersonating many SSIDs", urgent=True)
             if proc.poll() is not None:
-                err = (proc.stderr.read() if proc.stderr else b"").decode("utf-8", "replace").strip()
+                raw = proc.stderr.read() if proc.stderr else b""
                 with self._lock:
-                    self._err = err or f"tshark exited {proc.returncode}"
+                    self._err = _clean_capture_err(raw, proc.returncode)
                 break
 
     def _next_key(self):
@@ -8153,9 +8225,9 @@ class _LanCaptureScreen(Screen):
                     cols = (rl.decode("utf-8", "replace").rstrip("\n").split("\t") + [""] * nf)[:nf]
                     self._ingest([c.strip() for c in cols])
             if proc.poll() is not None:
-                err = (proc.stderr.read() if proc.stderr else b"").decode("utf-8", "replace").strip()
+                raw = proc.stderr.read() if proc.stderr else b""
                 with self._lock:
-                    self._err = err or f"tshark exited {proc.returncode}"
+                    self._err = _clean_capture_err(raw, proc.returncode)
                 break
 
     def _next_key(self):
