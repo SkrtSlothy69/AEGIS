@@ -48,6 +48,12 @@ These make AEGIS more than a set of independent checks:
   clustered by shared attacker/BSSID/target even when per-frame MACs are
   spoofed, with a confidence verdict. It reasons only over events that were
   actually logged.
+- **Attacker intelligence** profiles the adversary rather than the attack: a
+  per-attacker dossier with identity (MAC/vendor, or a per-BSSID bucket for a
+  MAC-rotating source), activity timeline, whether they singled you out, how many
+  days they keep returning (targeted vs drive-by), the toolkit inferred from
+  their behaviour, a threat score, the exact counter, and — when radiotap signal
+  was captured — whether they are approaching, with a distance estimate.
 - **Baseline drift** records this host's normal fingerprint — listeners,
   critical-config hashes, persistence (units/autostart/cron), gateway MAC, LAN
   devices, and AEGIS's own script hash — then reports exactly what changed: a new
