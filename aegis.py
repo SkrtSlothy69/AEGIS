@@ -6589,23 +6589,36 @@ def _vz_readkey(timeout):
     """Read one key. An escape sequence (arrows, including the modified/longer
     forms like ESC[1;5A and the SS3 ESC O-arrows) is consumed WHOLE, up to its
     final byte, so no stray bytes spill into the next frame and leave the cursor
-    jumping. Returns a token, a single printable char, or None on timeout."""
+    jumping. Returns a token, a single printable char, or None on timeout.
+
+    Reads the raw fd with os.read, NOT sys.stdin.read: the buffered text reader
+    slurps a whole burst (ESC [ A) on the first read and returns only the ESC,
+    leaving '[A' in Python's buffer where select() — which only sees the kernel
+    fd — can't find them. That made every arrow read as a bare ESC (dead keys).
+    os.read goes straight to the fd, so the whole sequence is visible."""
     import select as _s
-    r, _, _ = _s.select([sys.stdin], [], [], timeout)
+    fd = sys.stdin.fileno()
+    r, _, _ = _s.select([fd], [], [], timeout)
     if not r:
         return None
-    ch = sys.stdin.read(1)
+
+    def _rd1():
+        try:
+            b = os.read(fd, 1)
+        except OSError:
+            return ''
+        return b.decode('latin-1') if b else ''
+    ch = _rd1()
     if ch == '\x1b':
         seq = ''
-        # Wait a touch longer for the rest of an escape sequence than before: the
-        # 3 bytes of an arrow (ESC [ A) can be delivered a few ms apart (SSH, a
-        # busy box), and too tight a window split them — the arrow was then misread
-        # as a bare ESC and ignored, which felt laggy / skipped. 25 ms is still
-        # imperceptible for a real lone ESC press.
+        # The rest of an arrow can land a few ms after the ESC (SSH, a busy box),
+        # so wait briefly for it; still imperceptible for a real lone ESC press.
         first = True
-        while _s.select([sys.stdin], [], [], 0.05 if first else 0.025)[0]:
+        while _s.select([fd], [], [], 0.05 if first else 0.025)[0]:
             first = False
-            c = sys.stdin.read(1)
+            c = _rd1()
+            if not c:
+                break
             seq += c
             # stop on the sequence's final byte, but never on the leading
             # introducer itself (ESC O A / ESC [ A both have an alpha final)
