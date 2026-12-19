@@ -171,7 +171,7 @@ ACTIVITY = {
     "v": "silent", "y": "silent", "t": "silent",                   # read-only / advisory
     "0": "probe",                                                   # omniview (monitor rx + BLE scan emits)
     "cn": "silent", "al": "silent", "bc": "silent", "dl": "silent", "vz": "silent",  # read-only / canvas
-    "kc": "silent", "bl": "probe",                                  # correlation / baseline fingerprint (ss, ip neigh)
+    "kc": "silent", "ti": "silent", "bl": "probe",                  # correlation / intel over log / baseline fingerprint
     "3": "probe", "4": "probe", "i": "probe",                      # BLE / ARP / port scan
     "5": "change", "6": "change", "7": "change", "d": "change",
     "n": "change", "8": "change", "9": "change", "e": "change",
@@ -2684,16 +2684,24 @@ def _iface_channel(iface):
 
 
 def _parse_deauth_row(line):
-    """Return (source, destination, BSSID, kind) from one tshark fields row."""
-    parts = (line.rstrip("\n").split("\t") + ["", "", "", ""])[:4]
-    source, destination, bssid, subtype = (part.strip() for part in parts)
+    """Return (source, destination, BSSID, kind, signal_dbm|None) from one tshark
+    fields row. signal is optional — present only when radiotap.dbm_antsignal was
+    requested and the adapter supplies it; multi-antenna values take the strongest."""
+    parts = (line.rstrip("\n").split("\t") + ["", "", "", "", ""])[:5]
+    source, destination, bssid, subtype, sigraw = (part.strip() for part in parts)
     if not source:
         return None
     normalized = subtype.lower().replace("0x", "").lstrip("0") or "0"
     kind = "beacon" if normalized == "8" else "disassoc" if normalized == "a" else "deauth"
     if destination.lower() == "ff:ff:ff:ff:ff:ff":
         destination = "broadcast (all clients)"
-    return source, destination or "unknown target", bssid, kind
+    signal = None
+    if sigraw:
+        try:
+            signal = max(int(float(x)) for x in sigraw.split(",") if x.strip())
+        except Exception:
+            signal = None
+    return source, destination or "unknown target", bssid, kind, signal
 
 
 def _pick_wifi(state, wifis):
@@ -3051,7 +3059,7 @@ def _deauth_watch_summary(state, D, pin):
           f"{C('dim')}count ▪ from ━▶ to{RESET}")
     for a in attackers[:6]:
         _log_attack(state, "deauth", src=a["src"], src_vendor=a["vendor"], target=a["tgt"],
-                    bssid=a["bssid"], detail=f"{a['n']} frames in {secs}s")
+                    bssid=a["bssid"], detail=f"{a['n']} frames in {secs}s", power=a.get("sig", ""))
         print(_deauth_flow(a["src"], a["n"], a["vendor"], a["tgt"], a["bssid"], rate=a["rate"]))
     if flood:
         print(f"\n  {C('bad')}This is the signature of LANCUT's deauth attack — someone is forcing")
@@ -3946,12 +3954,15 @@ def _attacklog_path(state):
 
 
 def _log_attack(state, kind, src="", src_vendor="", target="", bssid="",
-                essid="", channel="", detail=""):
-    """Append one attribution record. Real events only — callers pass live data."""
+                essid="", channel="", detail="", power=""):
+    """Append one attribution record. Real events only — callers pass live data.
+    power is optional radiotap dBm (approach-trend input) — omitted when unknown."""
     try:
         rec = dict(ts=datetime.now().isoformat(timespec="seconds"), kind=kind,
                    src=src, src_vendor=src_vendor, target=target, bssid=bssid,
                    essid=essid, channel=str(channel), detail=detail)
+        if power not in ("", None):
+            rec["power"] = str(power)
         os.makedirs(os.path.dirname(_attacklog_path(state)), exist_ok=True)
         with open(_attacklog_path(state), "a") as f:
             f.write(json.dumps(rec) + "\n")
@@ -4294,6 +4305,222 @@ def do_killchain(state):
         ask(f"\n{C('dim')}enter…{RESET}")
     if getattr(scr, "jump", None):
         scr.jump(state)
+
+
+# ---------------------------------------------------------------------------
+# ATTACKER INTELLIGENCE — counter-recon: profile whoever is attacking YOU
+# ---------------------------------------------------------------------------
+# Kill-chain recognizes the ATTACK; this recognizes the ATTACKER. It fuses every
+# logged detection into a per-adversary dossier: identity (MAC/vendor or a spoof
+# bucket), activity timeline, whether they singled YOU out, how many days they
+# keep coming back (targeted vs drive-by), the toolkit inferred from their
+# behaviour, a signal/approach read when dBm was recorded, a threat score, and
+# the exact counter. Honest: a best-guess profile from real logged events only.
+
+_ATK_COUNTER = {
+    "deauth": "WPA3-SAE + PMF (802.11w) makes deauth impossible; else change channel / relocate / go dark [e].",
+    "eapol":  "WPA3-SAE has no capturable 4-way handshake; a long random passphrase defeats any offline crack.",
+    "karma":  "disable auto-join & 'ask to join'; verify your AP's BSSID; a KARMA box answers every probe — don't trust the SSID alone.",
+    "arp":    "static ARP for the gateway, or DHCP snooping / dynamic ARP inspection on the switch; watch [g]/[bl] for MAC swaps.",
+    "dhcp":   "lock DHCP to the real server (snooping), or pin your IP/gateway statically; a rogue server is a full LAN takeover attempt.",
+}
+
+
+def _fingerprint_technique(p):
+    """Infer the attacker's toolkit from the MIX of logged event kinds. Honest:
+    a behavioural best-guess, not fingerprint certainty."""
+    k = (p if isinstance(p, dict) else {}).get("kinds", {}) or {}
+    has = lambda *x: all(kk in k for kk in x)
+    if has("deauth", "eapol"):
+        return "handshake-capture kit (deauth → EAPOL grab: aircrack-ng / hcxdumptool)"
+    if has("karma", "deauth"):
+        return "evil-twin lure (deauth to push clients onto a cloned AP: wifiphisher / airgeddon)"
+    if has("arp", "dhcp"):
+        return "LAN MITM suite (ARP + rogue DHCP: bettercap / ettercap)"
+    if "karma" in k:
+        return "rogue-AP auto-responder (MANA / hostapd-mana / airbase-ng)"
+    if "eapol" in k:
+        return "handshake harvester (passive EAPOL capture)"
+    if "deauth" in k:
+        return "deauthentication flood (aireplay-ng / mdk4 / ESP8266 deauther)"
+    if "arp" in k:
+        return "ARP spoofing (gateway impersonation / MITM)"
+    if "dhcp" in k:
+        return "rogue DHCP (network-takeover attempt)"
+    return "unclassified — mixed / low-signal activity"
+
+
+def _attacker_threat(p):
+    """Score an attacker: volume + recurrence across days + whether they targeted
+    YOU + technique severity + multi-stage. Returns (label, score)."""
+    p = p if isinstance(p, dict) else {}
+    k = p.get("kinds", {}) or {}
+    score = min(40, p.get("n", 0))                       # volume (capped)
+    score += 15 * max(0, len(p.get("days", set())) - 1)  # came back on N days = targeted
+    if p.get("hit_you"):
+        score += 25
+    sev = {"eapol": 15, "karma": 15, "dhcp": 12, "arp": 10, "deauth": 8}
+    score += max((sev.get(kk, 0) for kk in k), default=0)
+    if len(k) >= 2:                                       # multi-stage = a real operator
+        score += 15
+    label = ("CRITICAL" if score >= 70 else "HIGH" if score >= 45
+             else "MED" if score >= 20 else "LOW")
+    return label, score
+
+
+def _signal_trend(powers):
+    """From (t, dBm) samples: is the attacker approaching? Needs ≥2 samples; dBm
+    closer to 0 = stronger = nearer. Honest about missing data."""
+    pw = sorted(powers or [])
+    if len(pw) < 2:
+        return dict(known=False, text="signal not recorded (approach-trend needs dBm logging)")
+    first, last = pw[0][1], pw[-1][1]
+    d = last - first
+    trend = "APPROACHING" if d >= 6 else "moving away" if d <= -6 else "steady"
+    est = _vz_rssi_m(last)
+    est_s = f"~{est:.1f}m" if est else "?"
+    return dict(known=True, trend=trend,
+                text=f"{trend} — {first}→{last} dBm, est {est_s} (signal estimate, not GPS)")
+
+
+def _attacker_counter(p):
+    """The single most relevant counter for this attacker's worst technique."""
+    k = (p if isinstance(p, dict) else {}).get("kinds", {}) or {}
+    for kind in ("eapol", "karma", "dhcp", "arp", "deauth"):
+        if kind in k:
+            return _ATK_COUNTER[kind]
+    return "monitor with OMNIVIEW [0] / threat monitor [m]; harden posture with a full audit [1]."
+
+
+def build_attacker_profiles(events, mine_macs=None):
+    """Aggregate logged attack events into per-adversary dossiers, worst-first.
+    A real source MAC groups by itself; an empty/randomized source groups into a
+    per-BSSID spoof bucket so a MAC-rotating attacker still forms one profile."""
+    events = events or []
+    mine = {(m or "").lower() for m in (mine_macs or [])}
+    prof = {}
+    for e in events:
+        if not isinstance(e, dict):
+            continue
+        t = e.get("_t")
+        if t is None:
+            t = _ev_epoch(e)
+        if t is None:
+            continue
+        src = (e.get("src") or "").lower()
+        kind = e.get("kind") or "?"
+        spoofed = (not src) or is_randomized_mac(src)
+        key = src if (src and not spoofed) else f"spoofed@{(e.get('bssid') or '?').lower()}"
+        p = prof.get(key)
+        if p is None:
+            p = prof[key] = dict(key=key, macs=set(), vendor="", spoofed=spoofed,
+                                 first=t, last=t, days=set(), kinds={}, n=0,
+                                 targets=set(), hit_you=False, bssids=set(),
+                                 essids=set(), channels=set(), powers=[])
+        if src:
+            p["macs"].add(src)
+        v = e.get("src_vendor") or ""
+        if v and v not in ("SPOOFED", "randomized") and not p["vendor"]:
+            p["vendor"] = v
+        p["first"] = min(p["first"], t); p["last"] = max(p["last"], t)
+        try:
+            p["days"].add(datetime.fromtimestamp(t).strftime("%Y-%m-%d"))
+        except Exception:
+            pass
+        p["kinds"][kind] = p["kinds"].get(kind, 0) + 1
+        p["n"] += 1
+        tgt = (e.get("target") or "").strip()
+        if tgt:
+            p["targets"].add(tgt)
+            if "you" in tgt.lower() or tgt.lower() in mine:
+                p["hit_you"] = True
+        if e.get("bssid"):
+            p["bssids"].add(e["bssid"])
+        if e.get("essid"):
+            p["essids"].add(e["essid"])
+        if e.get("channel"):
+            p["channels"].add(str(e["channel"]))
+        pw = e.get("power")
+        if pw not in (None, ""):
+            try:
+                p["powers"].append((t, int(float(pw))))
+            except Exception:
+                pass
+    out = []
+    for p in prof.values():
+        p["tech"] = _fingerprint_technique(p)
+        p["threat"], p["threat_score"] = _attacker_threat(p)
+        p["approach"] = _signal_trend(p["powers"])
+        p["counter"] = _attacker_counter(p)
+        out.append(p)
+    out.sort(key=lambda p: (-p["threat_score"], -p["last"]))
+    return out
+
+
+def _attacker_intel_collect(state):
+    caps = state.get("caps") or {}
+    mine = [i.get("mac", "") for i in caps.get("ifaces", []) if i.get("mac")]
+    profs = build_attacker_profiles(_load_attack_events(state), mine)
+    targeting = sum(1 for p in profs if p["hit_you"])
+    persistent = sum(1 for p in profs if len(p["days"]) >= 2)
+    return dict(profiles=profs, n=len(profs), targeting=targeting, persistent=persistent)
+
+
+_THREAT_COL = {"CRITICAL": "bad", "HIGH": "bad", "MED": "warn", "LOW": "cy"}
+
+
+def _attacker_intel_print(D):
+    D = D or {}
+    profs = D.get("profiles", [])
+    if not profs:
+        print(f"\n  {C('ok')}No attacks logged yet — no adversaries to profile.{RESET}")
+        print(f"  {C('dim')}Detections from deauth/EAPOL/karma/ARP/DHCP watches and OMNIVIEW")
+        print(f"  feed this dossier as they happen (saved to attacks.jsonl).{RESET}")
+        return
+    print(f"\n  {C('hi')}{D['n']} adversary profile(s){RESET}  "
+          f"{C('bad')}{D['targeting']} targeting you{RESET} · "
+          f"{C('warn')}{D['persistent']} persistent (multi-day){RESET}\n")
+    for p in profs[:10]:
+        col = C(_THREAT_COL.get(p["threat"], "dim"))
+        ident = (f"{C('hi')}{sorted(p['macs'])[0]}{RESET}" if p["macs"]
+                 else f"{C('warn')}SPOOFED/randomized{RESET}")
+        ven = f" {C('dim')}[{p['vendor']}]{RESET}" if p["vendor"] else (
+            f" {C('dim')}[MAC rotating]{RESET}" if p["spoofed"] else "")
+        extra = f" (+{len(p['macs'])-1} more MAC)" if len(p["macs"]) > 1 else ""
+        print(f"  {col}▸ {p['threat']:<8}{RESET} {ident}{ven}{extra}")
+        tags = ", ".join(f"{kk}×{vv}" for kk, vv in sorted(p["kinds"].items(),
+                                                           key=lambda x: -x[1]))
+        print(f"      {C('txt')}{p['n']} event{'s' if p['n'] != 1 else ''}{RESET} {C('dim')}({tags}){RESET} · "
+              f"{C('dim')}{len(p['days'])} day(s) · first {_rel_age(p['first'])} · "
+              f"last {_rel_age(p['last'])}{RESET}")
+        if p["hit_you"]:
+            print(f"      {C('bad')}⚠ targeted YOU directly{RESET}")
+        tgt = ", ".join(sorted(x for x in p["targets"] if x)[:3]) or "broadcast / unspecified"
+        print(f"      {C('dim')}targets:{RESET} {tgt}")
+        if p["essids"] or p["bssids"]:
+            aps = ", ".join(sorted(p["essids"])[:2] or sorted(p["bssids"])[:2])
+            ch = ("/".join(sorted(p["channels"])[:4])) if p["channels"] else "?"
+            print(f"      {C('dim')}via AP:{RESET} {aps}  {C('dim')}ch {ch}{RESET}")
+        print(f"      {C('cy')}kit:{RESET} {C('txt')}{p['tech']}{RESET}")
+        ap = p["approach"]
+        acol = C("bad") if ap.get("trend") == "APPROACHING" else C("dim")
+        print(f"      {C('cy')}signal:{RESET} {acol}{ap['text']}{RESET}")
+        print(f"      {C('ok')}counter:{RESET} {C('dim')}{p['counter']}{RESET}\n")
+    if len(profs) > 10:
+        print(f"  {C('dim')}… {len(profs)-10} more (lower threat).{RESET}")
+
+
+def do_attacker_intel(state):
+    clear(); banner()
+    _bar("ATTACKER INTELLIGENCE", "counter-recon on whoever's hitting you", accent="bad")
+    _attacker_intel_print(_attacker_intel_collect(state))
+    if not _TTY:
+        return
+    ch = ask(f"\n  {C('dim')}[a]=raw attack log · [k]=kill-chain · enter=back: {RESET}").strip().lower()
+    if ch == "a":
+        do_attack_log(state)
+    elif ch == "k":
+        do_killchain(state)
 
 
 # ---------------------------------------------------------------------------
@@ -5295,6 +5522,10 @@ FUNC_HELP = {
            "Fuses the separate detections (deauth, EAPOL, karma, ARP, DHCP) into incidents and recognizes whole LANCUT attack playbooks — e.g. deauth + handshake burst = capture-to-crack — with a confidence verdict.",
            "clusters ~/AEGIS/attacks.jsonl events by shared attacker/BSSID/target + time; reasons only over real logged events.", "nothing",
            "see the ATTACK, not just scattered events — the one view other panels can't build"),
+    "ti": ("Attacker intelligence",
+           "Counter-recon: fuses every logged detection into a per-adversary dossier — identity (MAC/vendor or a spoof bucket), activity timeline, whether they singled YOU out, how many days they keep coming back, the toolkit inferred from their behaviour, a signal/approach read when dBm was recorded, a threat score, and the exact counter.",
+           "aggregates ~/AEGIS/attacks.jsonl worst-first; groups a MAC-rotating attacker into a per-BSSID spoof bucket; reasons only over real logged events.", "nothing",
+           "know the ATTACKER, not just the attack — persistent/targeted vs drive-by, their kit, and whether they're getting closer"),
     "bl": ("Baseline drift",
            "Records your box's normal fingerprint (listeners, critical-config hashes, persistence, gateway MAC, LAN devices) and reports exactly what changed — a new listening port, a tampered sudoers/ssh/hosts file, a fresh autostart, a swapped gateway MAC (MITM), or a new device.",
            "live reads (ss, ip neigh, file hashes) compared to ~/AEGIS/baseline.json; a gateway-MAC change is also fed to the kill-chain correlator.", "nothing",
@@ -6317,7 +6548,7 @@ class _ThreatMonitorScreen(Screen):
                  "-Y", "wlan.fc.type_subtype==0x0c || wlan.fc.type_subtype==0x0a || "
                        "wlan.fc.type_subtype==0x08",
                  "-T", "fields", "-e", "wlan.sa", "-e", "wlan.da", "-e", "wlan.bssid",
-                 "-e", "wlan.fc.type_subtype"],
+                 "-e", "wlan.fc.type_subtype", "-e", "radiotap.dbm_antsignal"],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
         except Exception as e:
             with self._lock:
@@ -6336,7 +6567,7 @@ class _ThreatMonitorScreen(Screen):
                     row = _parse_deauth_row(rl.decode("utf-8", "replace"))
                     if not row:
                         continue
-                    source, dest, bssid, kind = row
+                    source, dest, bssid, kind, _sig = row
                     if kind == "beacon":
                         with self._lock:
                             self._beacons += 1
@@ -6482,7 +6713,7 @@ class _DeauthWatchScreen(Screen):
                  "-Y", "wlan.fc.type_subtype==0x0c || wlan.fc.type_subtype==0x0a || "
                        "wlan.fc.type_subtype==0x08",
                  "-T", "fields", "-e", "wlan.sa", "-e", "wlan.da", "-e", "wlan.bssid",
-                 "-e", "wlan.fc.type_subtype"],
+                 "-e", "wlan.fc.type_subtype", "-e", "radiotap.dbm_antsignal"],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
         except Exception as e:
             with self._lock:
@@ -6501,18 +6732,20 @@ class _DeauthWatchScreen(Screen):
                     row = _parse_deauth_row(rl.decode("utf-8", "replace"))
                     if not row:
                         continue
-                    source, dest, bssid, kind = row
+                    source, dest, bssid, kind, sig = row
                     if kind == "beacon":
                         with self._lock:
                             self._beacons += 1
                         continue
                     with self._lock:
                         a = self._attackers.setdefault(
-                            source, dict(n=0, kinds=set(), targets=set(), bssids=set()))
+                            source, dict(n=0, kinds=set(), targets=set(), bssids=set(), sigs=[]))
                         a["n"] += 1; a["kinds"].add(kind)
                         a["targets"].add(dest)
                         if bssid:
                             a["bssids"].add(bssid)
+                        if sig is not None:
+                            a["sigs"].append(sig)
                         self._total += 1
                         if self._flood() and not self._notified:
                             self._notified = True; fire = True
@@ -6544,11 +6777,13 @@ class _DeauthWatchScreen(Screen):
             out = []
             for src, a in worst:
                 tgt = ", ".join(list(a["targets"])[:2]) or "everyone (broadcast)"
+                sgs = a.get("sigs") or []
                 out.append(dict(
                     src=src, n=a["n"], rate=round(a["n"] / el, 1),
                     kinds="/".join(sorted(a["kinds"])),
                     vendor=("SPOOFED" if is_randomized_mac(src) else (oui_vendor(src) or "?")),
-                    tgt=tgt, bssid=(next(iter(a["bssids"]), "") if a["bssids"] else "")))
+                    tgt=tgt, bssid=(next(iter(a["bssids"]), "") if a["bssids"] else ""),
+                    sig=(max(sgs) if sgs else "")))     # strongest = closest this window
             return dict(attackers=out, total=self._total, beacons=self._beacons,
                         err=self._err, elapsed=el, flood=self._flood())
 
@@ -7892,6 +8127,7 @@ MENU = [
     ("bc", "Beacon monitor", "catch C2 heartbeat / exfil re-pinging ★", do_beacon_monitor, True),
     ("al", "Attack log", "who attacked you & when (history)", do_attack_log, True),
     ("kc", "Kill-chain correlation", "fuse detections → live attack playbooks ★", do_killchain, True),
+    ("ti", "Attacker intelligence", "counter-recon dossier on who's attacking you ★", do_attacker_intel, True),
     ("bl", "Baseline drift", "what changed vs your box's normal fingerprint ★", do_baseline, True),
     ("3", "Unwanted-tracker sweep", "AirTag/Tile/SmartTag following you", do_tracker_sweep, True),
     ("4", "New-device check", "who's on my network", do_newdev, True),
@@ -8105,7 +8341,11 @@ def selftest():
     check("live deauth rows preserve claimed source, broadcast target, AP, and subtype",
           _parse_deauth_row("02:11:22:33:44:55\tff:ff:ff:ff:ff:ff\taa:bb:cc:dd:ee:ff\t0x000a\n")
           == ("02:11:22:33:44:55", "broadcast (all clients)",
-              "aa:bb:cc:dd:ee:ff", "disassoc"))
+              "aa:bb:cc:dd:ee:ff", "disassoc", None))
+    check("live deauth rows parse radiotap signal (strongest of multi-antenna)",
+          _parse_deauth_row("02:11:22:33:44:55\taa:bb:cc:dd:ee:01\taa:bb:cc:dd:ee:ff\t0x000c\t-72,-60\n")
+          == ("02:11:22:33:44:55", "aa:bb:cc:dd:ee:01",
+              "aa:bb:cc:dd:ee:ff", "deauth", -60))
 
     calls = []
     original_run = globals()["run"]
