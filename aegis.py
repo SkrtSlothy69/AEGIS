@@ -171,6 +171,7 @@ ACTIVITY = {
     "v": "silent", "y": "silent", "t": "silent",                   # read-only / advisory
     "0": "probe",                                                   # omniview (monitor rx + BLE scan emits)
     "cn": "silent", "al": "silent", "bc": "silent", "dl": "silent", "vz": "silent",  # read-only / canvas
+    "kc": "silent",                                                 # correlation over logged events
     "3": "probe", "4": "probe", "i": "probe",                      # BLE / ARP / port scan
     "5": "change", "6": "change", "7": "change", "d": "change",
     "n": "change", "8": "change", "9": "change", "e": "change",
@@ -3847,6 +3848,238 @@ def do_attack_log(state):
     ask(f"\n{C('dim')}enter…{RESET}")
 
 
+# ---------------------------------------------------------------------------
+# KILL-CHAIN CORRELATION — fuse the separate detectors into one incident view
+# ---------------------------------------------------------------------------
+# AEGIS owns the matching offense tool (LANCUT), so it knows the exact multi-step
+# playbooks an attacker runs. Each detector logs atomic events to attacks.jsonl;
+# this engine clusters those events by shared entity + time and recognizes the
+# whole attack chain — turning "a deauth here, an EAPOL burst there" into
+# "someone is running the handshake-capture playbook against you RIGHT NOW."
+# Honest by construction: it only ever reasons over events the detectors really
+# logged, and it states its confidence rather than asserting certainty.
+
+_AIR_KINDS = {"deauth", "disassoc", "eapol", "karma", "beacon", "beacon_flood",
+              "probe", "rogue_ap", "evil_twin", "pmkid"}
+_LAN_KINDS = {"arp", "dhcp"}
+
+KILLCHAINS = [
+    dict(id="handshake_capture", name="Handshake capture-to-crack",
+         stages=["deauth", "eapol"],
+         desc="Forced disconnects plus a 4-way-handshake burst = capturing your "
+              "handshake to crack offline (LANCUT's deauth→capture→smartcrack).",
+         defense="WPA3/SAE has no capturable PSK; PMF blocks the deauth; a long "
+                 "random passphrase makes an offline crack hopeless."),
+    dict(id="evil_twin", name="Evil-twin / MITM lure",
+         stages=["karma", "deauth"],
+         desc="A radio answering many SSIDs (or a cloned AP) plus deauths to push "
+              "your device off the real AP and onto the fake one.",
+         defense="Don't auto-join open networks; verify the BSSID; forget saved "
+                 "open SSIDs; tunnel everything over your VPN."),
+    dict(id="lan_mitm", name="LAN intercept (ARP/DHCP MITM)",
+         stages=["arp", "dhcp"],
+         desc="Your gateway claimed by two MACs and/or a second DHCP server = "
+              "traffic interception on the wire.",
+         defense="Static ARP for the gateway, DHCP snooping, or route over VPN."),
+]
+
+
+def _ev_epoch(e):
+    try:
+        return datetime.fromisoformat(e.get("ts", "")).timestamp()
+    except Exception:
+        return None
+
+
+def _ev_domain(kind):
+    if kind in _LAN_KINDS:
+        return "lan"
+    if kind in _AIR_KINDS:
+        return "air"
+    return "other"
+
+
+def _load_attack_events(state):
+    """Every recorded attack event, oldest-first, each with a parsed epoch."""
+    out = []
+    try:
+        with open(_attacklog_path(state)) as f:
+            for ln in f:
+                ln = ln.strip()
+                if not ln:
+                    continue
+                try:
+                    e = json.loads(ln)
+                except Exception:
+                    continue
+                t = _ev_epoch(e)
+                if t is not None:
+                    e["_t"] = t
+                    out.append(e)
+    except Exception:
+        pass
+    out.sort(key=lambda e: e["_t"])
+    return out
+
+
+def correlate_attacks(events, window=600, co_window=180):
+    """Cluster atomic attack events into incidents and recognize kill-chains.
+
+    An event joins an open incident if it shares an entity (BSSID / attacker MAC /
+    target) within `window` seconds, OR belongs to the same domain (air vs LAN)
+    within the tighter `co_window` (a single attacker running a playbook hits the
+    same airspace/segment even when the per-frame MAC differs or is spoofed).
+    Returns incidents (unsorted) classified against KILLCHAINS."""
+    incidents = []
+    for e in (events or []):
+        t = e.get("_t")
+        if t is None:
+            continue
+        kind = e.get("kind", "")
+        bssid = (e.get("bssid") or "").lower()
+        src = (e.get("src") or "").lower()
+        tgt = (e.get("target") or "").lower()
+        dom = _ev_domain(kind)
+        placed = None
+        for inc in incidents:
+            gap = t - inc["end"]
+            shared = ((bssid and bssid in inc["bssids"]) or
+                      (src and src in inc["srcs"]) or
+                      (tgt and tgt in inc["tgts"]))
+            same_dom = dom != "other" and dom in inc["domains"]
+            if (shared and gap <= window) or (same_dom and gap <= co_window):
+                placed = inc
+                break
+        if placed is None:
+            placed = dict(events=[], start=t, end=t, bssids=set(), srcs=set(),
+                          tgts=set(), kinds=set(), domains=set())
+            incidents.append(placed)
+        placed["events"].append(e)
+        placed["end"] = max(placed["end"], t)
+        placed["start"] = min(placed["start"], t)
+        if bssid:
+            placed["bssids"].add(bssid)
+        if src:
+            placed["srcs"].add(src)
+        if tgt:
+            placed["tgts"].add(tgt)
+        placed["kinds"].add(kind)
+        if dom != "other":
+            placed["domains"].add(dom)
+    return [_classify_incident(inc) for inc in incidents]
+
+
+def _classify_incident(inc):
+    if not inc:
+        return dict(playbook=None, name="(empty)", verdict="SINGLE", severity="LOW",
+                    confidence=0.0, stages_present=[], stages_total=[], kinds=[],
+                    attackers=[], bssids=[], targets=[], essids=[], count=0,
+                    start=0, end=0, timeline=[], desc="", defense="")
+    kinds = inc["kinds"]
+    best, best_present = None, []
+    for pb in KILLCHAINS:
+        present = [s for s in pb["stages"] if s in kinds]
+        if len(present) > len(best_present):
+            best, best_present = pb, present
+    if best and len(best_present) == len(best["stages"]) and len(best["stages"]) >= 2:
+        verdict, severity = "CONFIRMED", "HIGH"
+        name, desc, defense = best["name"], best["desc"], best["defense"]
+        stages_total = best["stages"]
+        confidence = 1.0
+    elif len([k for k in kinds if k]) >= 2:
+        verdict, severity = "MULTI", "MED"
+        name = (f"multi-stage activity ({best['name']}?)" if best and best_present
+                else "multi-stage attack activity")
+        desc = (best["desc"] if best else "Several attack types seen together.")
+        defense = (best["defense"] if best else "Investigate the sources below.")
+        stages_total = best["stages"] if best else sorted(k for k in kinds if k)
+        confidence = round(len(best_present) / len(best["stages"]), 2) if best else 0.5
+    else:
+        only = next((k for k in kinds if k), "activity")
+        verdict, severity = "SINGLE", "LOW"
+        name = f"{only} event(s)"
+        desc = "A single detector fired; not (yet) a multi-step chain."
+        defense = "Keep the matching live monitor open to see if it escalates."
+        stages_total = [only]
+        confidence = 0.33
+    tl = sorted(inc["events"], key=lambda e: e["_t"])
+    timeline = [dict(ts=e.get("ts", ""), kind=e.get("kind", ""), src=e.get("src", ""),
+                     detail=e.get("detail", "")) for e in tl]
+    return dict(
+        playbook=(best["id"] if best else None), name=name, verdict=verdict,
+        severity=severity, confidence=confidence,
+        stages_present=[s for s in stages_total if s in kinds],
+        stages_total=list(stages_total),
+        kinds=sorted(k for k in kinds if k),
+        attackers=sorted(inc["srcs"]), bssids=sorted(inc["bssids"]),
+        targets=sorted(inc["tgts"]),
+        essids=sorted({e.get("essid", "") for e in inc["events"] if e.get("essid")}),
+        count=len(inc["events"]), start=inc["start"], end=inc["end"],
+        timeline=timeline, desc=desc, defense=defense)
+
+
+def _killchain_collect(state):
+    events = _load_attack_events(state)
+    incidents = correlate_attacks(events)
+    sev_rank = {"HIGH": 0, "MED": 1, "LOW": 2}
+    incidents.sort(key=lambda i: (sev_rank.get(i["severity"], 3), -i["end"]))
+    return dict(incidents=incidents,
+                confirmed=sum(1 for i in incidents if i["verdict"] == "CONFIRMED"),
+                multi=sum(1 for i in incidents if i["verdict"] == "MULTI"),
+                total_events=len(events), nincidents=len(incidents))
+
+
+def _rel_age(epoch, now=None):
+    if not epoch:
+        return "—"
+    now = now if now is not None else time.time()
+    d = max(0, int(now - epoch))
+    if d < 60:
+        return f"{d}s ago"
+    if d < 3600:
+        return f"{d // 60}m ago"
+    if d < 86400:
+        return f"{d // 3600}h ago"
+    return f"{d // 86400}d ago"
+
+
+def _killchain_print_once(D):
+    print()
+    if not D or not D.get("nincidents"):
+        print(f"  {C('ok')}No correlated attack chains — "
+              f"{(D or {}).get('total_events', 0)} event(s) on record.{RESET}")
+        print(f"  {C('dim')}Run the live monitors (sudo) so detections feed the correlator.{RESET}")
+        return
+    print(f"  {C('hi')}{D['nincidents']} incident(s){RESET}  "
+          f"{C('bad')}{D['confirmed']} confirmed{RESET}  "
+          f"{C('warn')}{D['multi']} multi-stage{RESET}  "
+          f"{C('dim')}from {D['total_events']} events{RESET}\n")
+    for i in D["incidents"][:8]:
+        vcol = C("bad") if i["verdict"] == "CONFIRMED" else C("warn") if i["verdict"] == "MULTI" else C("dim")
+        chips = " ".join((f"{C('ok')}{s}✓{RESET}" if s in i["stages_present"]
+                          else f"{C('dim')}{s}·{RESET}") for s in i["stages_total"])
+        who = ", ".join(i["attackers"][:2]) or "unattributed source"
+        tgt = ", ".join(i["targets"][:2]) or "broadcast / you"
+        ess = f" on {C('cy')}{', '.join(i['essids'][:2])}{RESET}" if i["essids"] else ""
+        print(f"  {vcol}▸ {i['verdict']:<9}{RESET} {C('hi')}{i['name']}{RESET}  "
+              f"{C('dim')}{int(i['confidence']*100)}% · {_rel_age(i['end'])}{RESET}")
+        print(f"      stages: {chips}")
+        print(f"      {C('bad')}{who}{RESET} → {C('warn')}{tgt}{RESET}{ess}  "
+              f"{C('dim')}({i['count']} events){RESET}")
+        print(f"      {C('ok')}defense:{RESET} {C('dim')}{i['defense']}{RESET}")
+
+
+def do_killchain(state):
+    if not _TTY:
+        clear(); banner(); _bar("KILL-CHAIN CORRELATION", "attacks fused into incidents", accent="bad")
+        _killchain_print_once(_killchain_collect(state))
+        return
+    scr = _KillChainScreen(state)
+    scr.run()
+    if getattr(scr, "jump", None):
+        scr.jump(state)
+
+
 def do_dossier(state):
     clear(); banner()
     _bar("DEVICE DOSSIER", "profile one device", accent="cy")
@@ -4458,6 +4691,10 @@ FUNC_HELP = {
            "Every over-the-air attack AEGIS recorded — who (MAC + vendor), when, and the target/SSID — with repeat-offender ranking.",
            "reads ~/AEGIS/attacks.jsonl written live by OMNIVIEW and deauth-watch.", "nothing",
            "a durable record of who's come after you"),
+    "kc": ("Kill-chain correlation",
+           "Fuses the separate detections (deauth, EAPOL, karma, ARP, DHCP) into incidents and recognizes whole LANCUT attack playbooks — e.g. deauth + handshake burst = capture-to-crack — with a confidence verdict.",
+           "clusters ~/AEGIS/attacks.jsonl events by shared attacker/BSSID/target + time; reasons only over real logged events.", "nothing",
+           "see the ATTACK, not just scattered events — the one view other panels can't build"),
     "3": ("Unwanted-tracker sweep",
           "Scans for AirTags / Tile / SmartTags that are physically following you across several passes.",
           "Passive BLE scans via bluetoothctl, signature + RSSI-trend matching.",
@@ -6620,6 +6857,78 @@ class _DhcpWatchScreen(_LanCaptureScreen):
                 cv.text(8, y, f"mac {', '.join(s['macs'])}"[:cv.w - 10], P["dim"]); y += 1
 
 
+class _KillChainScreen(Screen):
+    """Live kill-chain correlation on the engine. Re-reads the attack log off the
+    UI thread, fuses atomic detections into incidents, and renders them worst-first
+    as recognized LANCUT playbooks with a confidence bar, stage chips, attacker →
+    target, and the defense. Press a to open the raw attack log."""
+    name = "KILL-CHAIN CORRELATION"
+    interval = 4.0
+    collect = staticmethod(_killchain_collect)
+    help_lines = ("CONFIRMED = full attack playbook recognized",
+                  "MULTI = several attack types together",
+                  "stage chips: ✓ seen · · not seen",
+                  "a  open the raw attack log")
+
+    def __init__(self, state, **kw):
+        super().__init__(state, **kw)
+        self.jump = None
+
+    def on_key(self, k):
+        if k in ("a", "A"):
+            self.jump = do_attack_log
+            return "quit"
+        return None
+
+    def draw(self, cv, P, D):
+        confirmed = D["confirmed"] if D else 0
+        accent = P["bad"] if confirmed else P["acc"]
+        cv.gtext(2, 0, "▚▚ KILL-CHAIN CORRELATION", accent, P["bad"])
+        cv.text(31, 0, "attacks fused into incidents · ? help · a log · q", P["dim"])
+        if D is None:
+            cv.text(2, 3, "correlating attack events…", P["dim"]); return
+        cv.text(2, 2, f"{D['nincidents']} incident(s)", P["txt"])
+        cv.text(20, 2, f"{D['confirmed']} CONFIRMED", P["bad"])
+        cv.text(36, 2, f"{D['multi']} multi-stage", P["warn"])
+        cv.text(54, 2, f"{D['total_events']} events", P["dim"])
+        cv.panel(2, 4, cv.w - 4, cv.h - 7, P["pan"], accent,
+                 "INCIDENTS · worst first · recognized LANCUT playbooks")
+        y = 6
+        if not D["incidents"]:
+            cv.text(4, y, "no correlated attack chains yet.", P["ok"])
+            cv.text(4, y + 1, "run the live monitors (sudo) so detections feed the correlator.",
+                    P["dim"])
+            return
+        tagc = {"CONFIRMED": P["bad"], "MULTI": P["warn"], "SINGLE": P["dim"]}
+        for i in D["incidents"]:
+            if y >= cv.h - 5:
+                break
+            vc = tagc.get(i["verdict"], P["dim"])
+            cv.text(4, y, f"{i['verdict']:<9}", vc)
+            cv.text(14, y, i["name"][:cv.w - 40], P["hi"] if "hi" in P else P["txt"])
+            cv.text(cv.w - 20, y, f"{int(i['confidence']*100):>3}% {_rel_age(i['end'])}", P["dim"])
+            y += 1
+            # confidence bar + stage chips
+            barw = 18
+            fill = int(barw * i["confidence"])
+            for xi in range(barw):
+                cv.cell(6 + xi, y, '█' if xi < fill else '─',
+                        vc if xi < fill else P["dim"], P["bt"])
+            x = 6 + barw + 2
+            for s in i["stages_total"]:
+                seen = s in i["stages_present"]
+                chip = f"{s}{'✓' if seen else '·'}"
+                cv.text(x, y, chip, P["ok"] if seen else P["dim"]); x += len(chip) + 2
+            y += 1
+            who = ", ".join(i["attackers"][:2]) or "unattributed source"
+            tgt = ", ".join(i["targets"][:2]) or "broadcast / you"
+            ess = f"  on {', '.join(i['essids'][:2])}" if i["essids"] else ""
+            cv.text(6, y, f"{who} → {tgt}{ess}  ({i['count']} ev)"[:cv.w - 8], P["warn"]); y += 1
+            if y < cv.h - 4:
+                cv.text(6, y, ("↳ " + i["defense"])[:cv.w - 8], P["dim"]); y += 1
+            y += 1
+
+
 class _OmniviewScreen(Screen):
     """OMNIVIEW on the shared engine: airodump + a deauth tshark reader + a BLE
     scanner feed shared buffers; a builder thread turns them into a render
@@ -6973,6 +7282,7 @@ MENU = [
     ("cn", "Connection map (live)", "who YOUR machine is talking to ★", do_connections, True),
     ("bc", "Beacon monitor", "catch C2 heartbeat / exfil re-pinging ★", do_beacon_monitor, True),
     ("al", "Attack log", "who attacked you & when (history)", do_attack_log, True),
+    ("kc", "Kill-chain correlation", "fuse detections → live attack playbooks ★", do_killchain, True),
     ("3", "Unwanted-tracker sweep", "AirTag/Tile/SmartTag following you", do_tracker_sweep, True),
     ("4", "New-device check", "who's on my network", do_newdev, True),
     ("m", "Threat monitor (live)", "continuous who's-attacking feed ★", do_threat_monitor, True),
