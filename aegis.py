@@ -1466,7 +1466,7 @@ def write_report(state, grouped, sc):
                     row = [x["area"], x["sev"], x["title"], x.get("detail", ""),
                            x.get("fix", ""), x.get("evidence", "")]
                     f.write(",".join(_csv_cell(c) for c in row) + "\n")
-        write_html_report(os.path.join(wd, f"aegis_audit_{ts}.html"), grouped, sc)
+        write_html_report(os.path.join(wd, f"aegis_audit_{ts}.html"), grouped, sc, state)
         return txt
     except Exception:
         return ""
@@ -1484,7 +1484,85 @@ def _csv_cell(value):
     return '"' + text.replace('"', '""') + '"'
 
 
-def write_html_report(path, grouped, sc):
+def _forensic_html(state):
+    """Fold the threat-intelligence picture — correlated attack chains, attacker
+    dossiers, and baseline drift — into the audit report, so one export is a
+    complete evidence package. Each section is best-effort and never breaks the
+    report. Returns an HTML fragment ('' if there's nothing to add)."""
+    if not state:
+        return ""
+    out = []
+    # --- correlated attack chains ---
+    try:
+        kc = _killchain_collect(state)
+        incs = (kc or {}).get("incidents", [])
+        if incs:
+            out.append('<h2>⛓ Correlated attack chains</h2>')
+            for i in incs[:12]:
+                vc = "#ff5a6e" if i["verdict"] == "CONFIRMED" else "#ffc45c"
+                stages = ", ".join(i.get("stages_present", [])) or "-"
+                out.append(
+                    f'<div class="f"><span class="sev" style="background:{vc}">{_esc(i["verdict"])}</span>'
+                    f'<div class="body"><div class="t">{_esc(i["name"])} '
+                    f'· {int(i.get("confidence",0)*100)}%</div>'
+                    f'<div class="d">stages: {_esc(stages)} · attackers: '
+                    f'{_esc(", ".join(i.get("attackers", [])) or "unattributed")}</div>'
+                    f'<div class="fix">{_esc(i.get("defense",""))}</div></div></div>')
+    except Exception:
+        pass
+    # --- attacker dossiers ---
+    try:
+        intel = _attacker_intel_collect(state)
+        profs = (intel or {}).get("profiles", [])
+        if profs:
+            out.append(f'<h2>🎯 Attacker dossiers '
+                       f'<span class="d">({intel["targeting"]} targeting you · '
+                       f'{intel["persistent"]} persistent)</span></h2>')
+            tcol = {"CRITICAL": "#ff5a6e", "HIGH": "#ff5a6e", "MED": "#ffc45c", "LOW": "#9a86ff"}
+            for p in profs[:12]:
+                ident = (sorted(p["macs"])[0] if p["macs"] else "SPOOFED/randomized")
+                gip = _first_public_ip(list(p["macs"]) + list(p["targets"]))
+                geo = f' · {_esc(geoip_label(gip))}' if gip else ""
+                you = ' · <b style="color:#ff5a6e">TARGETED YOU</b>' if p["hit_you"] else ""
+                out.append(
+                    f'<div class="f"><span class="sev" style="background:{tcol.get(p["threat"],"#ccc")}">'
+                    f'{_esc(p["threat"])}</span><div class="body">'
+                    f'<div class="t">{_esc(ident)}{" [" + _esc(p["vendor"]) + "]" if p["vendor"] else ""}{you}</div>'
+                    f'<div class="d">{p["n"]} events · {len(p["days"])} day(s){geo} · '
+                    f'{_esc(p["tech"])}</div>'
+                    f'<div class="ev">{_esc(p["approach"]["text"])}</div>'
+                    f'<div class="fix">{_esc(p["counter"])}</div></div></div>')
+    except Exception:
+        pass
+    # --- baseline drift ---
+    try:
+        bf = _baseline_file(state)
+        if os.path.exists(bf):
+            with open(bf) as f:
+                old = json.load(f)
+            diff = _baseline_diff(old, _fingerprint(state.get("caps") or {}))
+            sev = _drift_severity(diff)
+            dc = {"HIGH": "#ff5a6e", "MED": "#ffc45c", "NONE": "#50e696"}.get(sev, "#7a8699")
+            parts = []
+            for lbl, key in (("new listeners", "listeners_new"),
+                             ("changed configs", "files_changed"),
+                             ("new persistence", "persistence_new"),
+                             ("new devices", "devices_new")):
+                n = len(diff.get(key, []))
+                if n:
+                    parts.append(f"{n} {lbl}")
+            if diff.get("gateway_changed"):
+                parts.append("gateway MAC changed (MITM)")
+            summ = ", ".join(parts) if parts else "matches baseline — no drift"
+            out.append('<h2>🧬 Baseline drift</h2>'
+                       f'<div class="f"><span class="sev" style="background:{dc}">{sev}</span>'
+                       f'<div class="body"><div class="d">{_esc(summ)}</div></div></div>')
+    except Exception:
+        pass
+    return "".join(out)
+
+
+def write_html_report(path, grouped, sc, state=None):
     SEVCOL = {"HIGH": "#ff5a6e", "MED": "#ffc45c", "LOW": "#9a86ff", "OK": "#50e696", "INFO": "#7a8699"}
     gcol = "#50e696" if sc["grade"].startswith("A") else "#ffc45c" if sc["grade"] in ("B", "C") else "#ff5a6e"
     rows = []
@@ -1518,6 +1596,7 @@ h2{{margin:26px 0 8px;color:#8bd6ff;font-size:16px;border-bottom:1px solid #223;
 <div class="grade">{sc['grade']}</div>
 <div class="sub">score {sc['score']} · {sc['highs']} high · {sc['meds']} med · {sc['lows']} low</div>
 {''.join(rows)}
+{_forensic_html(state)}
 <div class="sub" style="margin-top:28px">Generated by AEGIS — companion to LANCUT. Every finding is a live probe, no fabricated CVEs.</div>
 </div></body></html>"""
     try:
