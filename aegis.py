@@ -9068,6 +9068,17 @@ def do_home_canvas(state):
                 sect_starts.append(len(nav)-1); pending_sect = False
     if not sect_starts:
         sect_starts = [0]
+    # letter-navigation: some commands have two-char keys (cn, kc, ti, tc, bl,
+    # dl, vz, bc, pk, al). Build the key set + the first letters that begin a
+    # two-char key, so typing that letter waits briefly for the second.
+    allkeys = {rows[ri][1][0] for ri in nav}
+    multi_prefixes = {kk[0] for kk in allkeys if len(kk) >= 2}
+
+    def _deck_find(ks):                        # nav index + key + fn for a key string
+        for ni2, ri2 in enumerate(nav):
+            if rows[ri2][1][0] == ks:
+                return ni2, rows[ri2][1][0], rows[ri2][1][3]
+        return None
     cursor = 0
     lastk = state["settings"].get("last_cmd_key")      # restore where you were
     if lastk:
@@ -9103,6 +9114,8 @@ def do_home_canvas(state):
         full = True          # first frame, and any frame after a sub-command, repaints whole
         filt = ""            # live "/" filter query
         filtering = False    # True while typing into the filter
+        pending = ""         # first letter of a possible two-char key
+        pending_t = 0.0      # when that letter was pressed (monotonic)
         while True:
             D = snap.latest() or _vz_loading_snapshot()
             # filtered view of the command list ("/" to filter by name/key/note)
@@ -9218,6 +9231,19 @@ def do_home_canvas(state):
                     break
                 continue
             # ---- normal navigation ----
+            now_m = time.monotonic()
+            # a stale pending letter that is itself a complete command → run it
+            if pending and not k and (now_m - pending_t) > 0.6:
+                hit = _deck_find(pending); pending = ""
+                if hit:
+                    cursor = hit[0]
+                    if hit[1] == "q":
+                        raise KeyboardInterrupt
+                    if hit[2]:
+                        run_cmd(hit[2]); full = True
+            # any non-letter action cancels a half-typed key
+            if k and not (len(k) == 1 and k.isprintable()):
+                pending = ""
             if k == '/':
                 filtering = True; filt = ""; cursor = 0; full = True
             elif k == 'UP':
@@ -9246,6 +9272,7 @@ def do_home_canvas(state):
                     prevs = [s for s in sect_starts if s < cursor]
                     cursor = prevs[-1] if prevs else sect_starts[-1]
             elif k == 'ENTER':
+                pending = ""
                 if sel_row is not None:
                     ckey, label, note, fn = rows[sel_row][1]
                     if ckey == "q":
@@ -9253,16 +9280,25 @@ def do_home_canvas(state):
                     if fn:
                         run_cmd(fn); full = True
             elif k and len(k) == 1 and k.isprintable():
-                # direct single-char shortcut
-                for ni, ri in enumerate(nav):
-                    if rows[ri][1][0] == k:
-                        cursor = ni
-                        kk, _, _, fn = rows[ri][1]
-                        if kk == "q":
-                            raise KeyboardInterrupt
-                        if fn:
-                            run_cmd(fn); full = True
-                        break
+                # letter navigation with two-char-key support:
+                #   combine with a fresh pending first letter, else start one.
+                combo = (pending + k) if (pending and (now_m - pending_t) <= 0.6) else k
+                pending = ""
+                hit = _deck_find(combo)
+                if hit is None and len(combo) == 2:
+                    hit = _deck_find(k)            # 2nd char may start its own key
+                if hit is None and k in multi_prefixes:
+                    pending = k; pending_t = now_m  # wait for a possible 2nd char
+                    # move the cursor to the first command under this prefix as a hint
+                    pre = _deck_find(k)
+                    if pre:
+                        cursor = pre[0]
+                elif hit is not None:
+                    cursor = hit[0]
+                    if hit[1] == "q":
+                        raise KeyboardInterrupt
+                    if hit[2]:
+                        run_cmd(hit[2]); full = True
             elif k == '\x03':
                 break
     except KeyboardInterrupt:
