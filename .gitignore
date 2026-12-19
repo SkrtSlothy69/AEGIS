@@ -1,0 +1,7 @@
+# runtime data / reports — never commit
+data/
+config/
+*.log
+*.jsonl
+__pycache__/
+*.pyc
