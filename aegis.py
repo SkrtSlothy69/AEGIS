@@ -26,7 +26,7 @@ import socket
 import secrets
 import threading
 import subprocess
-from datetime import datetime
+from datetime import datetime, timedelta
 
 VERSION = "v0.2.2"
 
@@ -2554,6 +2554,31 @@ COUNTER_MAP = [
 ]
 
 
+def _sev_badge(level):
+    level = str(level or "?")
+    cols = {"HIGH": "bad", "MED": "warn", "LOW": "cy", "OK": "ok", "INFO": "dim"}
+    return f"{C(cols.get(level, 'dim'))}[ {level:^4} ]{RESET}"
+
+
+def _counter_footer(attack_substr):
+    """Link a WiFi-defense screen to the full attack→defense map by printing the
+    matching COUNTER_MAP row. attack_substr matches the attack name loosely."""
+    sub = (attack_substr or "").lower()
+    if not sub:
+        return
+    for atk, adesc, ctr, cdesc in COUNTER_MAP:
+        if sub in atk.lower():
+            print(f"\n  {C('dim')}⤷ counters LANCUT {C('bad')}{atk}{C('dim')} — {cdesc}{RESET}")
+            print(f"  {C('dim')}  full attack→defense map: press [c] from the deck.{RESET}")
+            return
+
+
+def _wifi_footer(level, text, attack_substr=""):
+    """Uniform severity verdict + counter-map link for every WiFi-defense screen."""
+    print(f"\n  verdict: {_sev_badge(level)} {C('txt')}{text or ''}{RESET}")
+    _counter_footer(attack_substr)
+
+
 def do_counter_map(state):
     clear(); banner()
     _bar("COUNTER MAP", "LANCUT attack → AEGIS defense")
@@ -2883,6 +2908,17 @@ def do_wifi_selfaudit(state):
         print(f"  {C('warn')}none of your known SSIDs were seen this scan.{RESET}")
     if not known:
         print(f"  {C('dim')}({len(aps)} APs seen total; add your SSIDs to focus this.){RESET}")
+    scope = [a for a in aps if (not known) or a.get("essid", "").lower() in known]
+    kinds = {_classify_wifi_sec(a)[0] for a in scope}
+    if kinds & {"WEP", "OPEN", "WPA-PSK"}:
+        lvl, msg = "HIGH", "a scanned AP uses WEP/OPEN/WPA-PSK — trivially beaten. Upgrade now."
+    elif "WPA2-PSK" in kinds:
+        lvl, msg = "MED", "WPA2-PSK present — only a long random passphrase keeps LANCUT out."
+    elif kinds:
+        lvl, msg = "OK", "all scanned APs are WPA3 — no crackable handshake to capture."
+    else:
+        lvl, msg = "INFO", "no APs in scope to grade."
+    _wifi_footer(lvl, msg, "handshake capture")
     ask(f"\n{C('dim')}enter…{RESET}")
 
 
@@ -2926,11 +2962,18 @@ def do_rogue_ap(state):
                       f"{_classify_wifi_sec(a)[0]}  pwr {a.get('power','?')}")
             if len(sec) > 1:
                 print(f"      {C('bad')}security differs between twins — classic evil-twin sign.{RESET}")
+    own_twin = any((known and ess.lower() in known) and len({a["bssid"] for a in lst}) > 1
+                   for ess, lst in by_essid.items())
     if not alerts:
         print(f"  {C('ok')}No duplicate-ESSID / evil-twin patterns seen this scan.{RESET}")
+        _wifi_footer("OK", "no cloned SSID seen — but a twin can appear anytime; re-scan if you get odd disconnects.", "Evil Twin")
     else:
         print(f"\n  {C('dim')}Note: duplicate ESSIDs can be legit (mesh, 2.4+5GHz). Confirm by "
               f"BSSID vendor + whether security/channel is inconsistent.{RESET}")
+        if own_twin:
+            _wifi_footer("HIGH", "one of YOUR SSIDs appears on multiple BSSIDs — possible evil twin phishing your key.", "Evil Twin")
+        else:
+            _wifi_footer("MED", f"{alerts} duplicate-ESSID pattern(s) — verify vendor/security before trusting.", "Evil Twin")
     ask(f"\n{C('dim')}enter…{RESET}")
 
 
@@ -3085,12 +3128,15 @@ def do_wps_exposure(state):
     for r in rows:
         seen[r["bssid"]] = r
     print("\n" + _line())
+    mine_unlocked = 0
     if not seen:
         print(f"  {C('ok')}No WPS-enabled APs detected nearby.{RESET}")
     else:
         for r in seen.values():
             mine = known and r["essid"].lower() in known
             locked = r["locked"].lower().startswith("y")
+            if mine and not locked:
+                mine_unlocked += 1
             col = C("bad") if (mine and not locked) else C("warn")
             tag = "  (YOUR network!)" if mine else ""
             lk = "locked" if locked else f"{C('bad')}UNLOCKED — pixie/brute possible{RESET}"
@@ -3098,6 +3144,12 @@ def do_wps_exposure(state):
                   f"WPSv{r['ver']}  {lk}")
         print(f"\n  {C('ok')}defense: disable WPS on your router admin page — it's the easiest "
               f"WiFi attack LANCUT has.{RESET}")
+    if mine_unlocked:
+        _wifi_footer("HIGH", f"{mine_unlocked} of YOUR APs have WPS unlocked — pixie-dust can crack it in seconds. Disable WPS now.", "WPS PIN")
+    elif seen:
+        _wifi_footer("MED", "WPS-enabled APs nearby; if any is yours, disable WPS. Known ones look locked.", "WPS PIN")
+    else:
+        _wifi_footer("OK", "no WPS exposure seen — the pixie/reaver/bully path is closed here.", "WPS PIN")
     ask(f"\n{C('dim')}enter…{RESET}")
 
 
@@ -3252,6 +3304,11 @@ def do_probe_leak(state):
         print(f"  {C('dim')}(randomized source MACs above are the GOOD case.){RESET}")
     else:
         print(f"  {C('ok')}No directed probe-request leaks seen this window.{RESET}")
+    real_leakers = [sa for sa in leaks if not is_randomized_mac(sa)]
+    if real_leakers:
+        _wifi_footer("MED", f"{len(real_leakers)} device(s) with a real MAC naming saved SSIDs — trackable to those places. Forget old networks; randomize your own MAC ([6]).", "Airspace recon")
+    else:
+        _wifi_footer("OK", "no hardware-MAC devices broadcasting saved SSIDs — a passive sweep learns little.", "Airspace recon")
     ask(f"\n{C('dim')}enter…{RESET}")
 
 
@@ -3623,15 +3680,19 @@ def do_handshake_audit(state):
         print(f"  {C('bad')}{BOLD}⚠ WEAK — your passphrase was cracked instantly: {m.group(1)}{RESET}")
         print(f"  {C('ok')}fix NOW: set a long random passphrase (4+ random words), enable WPA3.{RESET}")
         notify(state, "⚠ AEGIS: weak WiFi password", "your passphrase is in a common list", urgent=True)
+        _wifi_footer("HIGH", "your own handshake fell to a common-password list — LANCUT's crack would too. Change it today.", "Password cracking")
     elif "Passphrase not in dictionary" in o or "KEY NOT FOUND" in o:
         print(f"  {C('ok')}✓ Not in the common-password list — good start.{RESET}")
         print(f"  {C('dim')}For a thorough test, re-run with a big wordlist in LANCUT. A strong")
         print(f"  passphrase + WPA3/PMF is the real defense.{RESET}")
+        _wifi_footer("LOW", "survived the common list — not proof of strength. A long random key + WPA3 is the real defense.", "Password cracking")
     elif "No valid WPA handshakes" in o or "no networks" in o.lower():
         print(f"  {C('warn')}No usable WPA handshake in that file for the given BSSID.{RESET}")
         print(f"  {C('dim')}Make sure it's a capture WITH a 4-way handshake (verify in LANCUT).{RESET}")
+        _wifi_footer("INFO", "no usable handshake in that file — nothing to grade. Re-capture with a 4-way handshake.", "Password cracking")
     else:
         print(f"  {C('dim')}aircrack output inconclusive — try specifying the BSSID.{RESET}")
+        _wifi_footer("INFO", "inconclusive aircrack output — try specifying the BSSID.", "Password cracking")
     ask(f"\n{C('dim')}enter…{RESET}")
 
 
@@ -4722,6 +4783,39 @@ def watch_mode(interval=300):
         print("\n[aegis --watch] stopped.")
 
 
+def _next_cron_run(cronline, now=None):
+    """Next fire time for a simple 'MIN HOUR * * *' daily cron line."""
+    now = now or datetime.now()
+    try:
+        parts = (cronline or "").split()
+        mn, hr = int(parts[0]), int(parts[1])
+    except Exception:
+        return None
+    cand = now.replace(hour=hr, minute=mn, second=0, microsecond=0)
+    if cand <= now:
+        cand += timedelta(days=1)
+    return cand
+
+
+def _rel_future(when, now=None):
+    if not when:
+        return "—"
+    now = now or datetime.now()
+    secs = (when - now).total_seconds()
+    if secs < 0:
+        return "overdue"
+    h = int(secs // 3600); m = int((secs % 3600) // 60)
+    return f"in {h}h {m}m" if h else f"in {m}m"
+
+
+def _tail_file(path, n=1):
+    try:
+        with open(path) as f:
+            return [l.rstrip("\n") for l in f.readlines()[-n:]]
+    except Exception:
+        return []
+
+
 def do_schedule(state):
     clear(); banner()
     _bar("SCHEDULED SCANS", "nightly auto-audit", accent="ok")
@@ -4732,7 +4826,23 @@ def do_schedule(state):
     rc, cur, _ = run(["crontab", "-l"], timeout=8)
     cur = cur if rc == 0 else ""
     installed = "# AEGIS" in cur
+    log = os.path.join(state["settings"].get("workdir", WORKDIR_DEFAULT), "scheduled.log")
     print(f"\n  status: {C('ok')+'scheduled' if installed else C('dim')+'not scheduled'}{RESET}")
+    if installed:
+        cl = next((l for l in cur.splitlines() if "# AEGIS" in l), "")
+        nxt = _next_cron_run(cl)
+        if nxt:
+            print(f"  next run: {C('cy')}{nxt.strftime('%a %Y-%m-%d %H:%M')}{RESET} "
+                  f"{C('dim')}({_rel_future(nxt)}){RESET}")
+    # last recorded audit (from history) + last scheduled-log line
+    hist = _load_history(state)
+    if hist:
+        last = hist[-1]
+        print(f"  last audit: {C('hi')}grade {last.get('grade','?')}{RESET} "
+              f"{C('dim')}(score {last.get('score','?')}) at {last.get('ts','?')}{RESET}")
+    tl = _tail_file(log, 1)
+    if tl:
+        print(f"  last log:  {C('dim')}{tl[0][:76]}{RESET}")
     print("\n  A nightly audit records your grade and desktop-alerts you if it gets")
     print("  worse — so posture drift never goes unnoticed.")
     print(f"\n  {C('cy')}[1]{RESET} schedule daily at 09:00   {C('cy')}[2]{RESET} remove   {C('cy')}[c]{RESET} cancel")
@@ -4740,7 +4850,6 @@ def do_schedule(state):
         print("non-interactive."); return
     ch = ask("\n> ").strip().lower()
     path = os.path.abspath(__file__)
-    log = os.path.join(state["settings"].get("workdir", WORKDIR_DEFAULT), "scheduled.log")
     lines = [l for l in cur.splitlines() if "# AEGIS" not in l]
     if ch == "1":
         lines.append(f"0 9 * * * python3 {path} --scan >> {log} 2>&1 # AEGIS")
@@ -4887,6 +4996,7 @@ def do_wifi_advice(state):
     print(f"\n  {C('dim')}AEGIS can't read your router's settings, so this is a checklist, not a")
     print("  live scan — do these in your router's admin page. Verify the result with")
     print(f"  'Own-AP crackability' (w) and 'WPS-exposure' (p).{RESET}")
+    _wifi_footer("INFO", "do all 8 and every LANCUT WiFi attack (crack, deauth, WPS, evil-twin) loses its foothold.", "Long-range")
     ask(f"\n{C('dim')}enter…{RESET}")
 
 
@@ -5032,8 +5142,10 @@ def do_help(state):
     if os.path.exists(LANCUT_PATH):
         print(f"  {C('ok')}companion detected:{RESET} LANCUT at {C('dim')}{LANCUT_PATH}{RESET}")
     print(f"\n  {C('dim')}type a function key for full detail (what/how/needs/value), "
-          f"or enter to go back.{RESET}")
-    k = ask("\n  detail for key: ").strip().lower()
+          f"or type a word to search commands — enter to go back.{RESET}")
+    k = ask("\n  detail for key / search: ").strip().lower()
+    if not k:
+        return
     fh = FUNC_HELP.get(k)
     if fh:
         clear(); banner()
@@ -5045,6 +5157,39 @@ def do_help(state):
         print(f"  {C('hi')}VALUE{RESET}  {C('ok')}{fh[4]}{RESET}")
         print(f"  {C('hi')}ON-AIR{RESET} {C(col)}{g} {ACTIVITY.get(k,'silent')}{RESET}")
         ask(f"\n{C('dim')}enter…{RESET}")
+        return
+    # not a key → treat as a search term across every command
+    hits = _help_search(k)
+    clear(); banner()
+    _bar("HELP · SEARCH", f"'{k}' — {len(hits)} match(es)", accent="cy")
+    if not hits:
+        print(f"\n  {C('dim')}no commands match '{k}'. try a word like "
+              f"'wifi', 'dns', 'attack' or 'mac'.{RESET}")
+    else:
+        print()
+        for key, label, note in hits:
+            print(f"  {C('hi')}{key:>3}{RESET}  {C('txt')}{label}{RESET}  {C('dim')}— {note}{RESET}")
+        print(f"\n  {C('dim')}run any with its key from the deck, or [?]→that key here "
+              f"for full detail.{RESET}")
+    ask(f"\n{C('dim')}enter…{RESET}")
+
+
+def _help_search(term):
+    """Fuzzy-ish command search across key + label + note + full help text."""
+    term = (term or "").strip().lower()
+    hits = []
+    if not term:
+        return hits
+    for row in MENU:
+        if not isinstance(row, (list, tuple)) or len(row) < 5 or row[0] == "sect":
+            continue
+        key, label, note = row[0], row[1], row[2]
+        fh = FUNC_HELP.get(key)
+        hay = " ".join([str(key), str(label), str(note)] +
+                       ([str(x) for x in fh[1:]] if fh else [])).lower()
+        if term in hay:
+            hits.append((key, label, note))
+    return hits
 
 
 # ---------------------------------------------------------------------------
