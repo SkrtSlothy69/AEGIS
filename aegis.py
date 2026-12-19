@@ -876,6 +876,127 @@ def resolve_host(ip="", mac="", lan=None, deep=True):
 
 
 # ---------------------------------------------------------------------------
+# OFFLINE GeoIP / ASN enrichment — who owns a remote IP, WITHOUT any lookup
+# that leaves this box. Country/ASN/org come only from a LOCAL MaxMind .mmdb if
+# one is installed (optional); otherwise AEGIS still classifies the address kind
+# from the number alone. Never whois, never an online geo API (that would leak
+# the very IPs you're investigating). Max-OPSEC by construction.
+# ---------------------------------------------------------------------------
+_GEO_CACHE = {}
+_GEO_READERS = {}
+_GEO_DB_PATHS = {
+    "country": ["/usr/share/GeoIP/GeoLite2-Country.mmdb",
+                "/var/lib/GeoIP/GeoLite2-Country.mmdb",
+                os.path.expanduser("~/.local/share/GeoIP/GeoLite2-Country.mmdb")],
+    "asn": ["/usr/share/GeoIP/GeoLite2-ASN.mmdb",
+            "/var/lib/GeoIP/GeoLite2-ASN.mmdb",
+            os.path.expanduser("~/.local/share/GeoIP/GeoLite2-ASN.mmdb")],
+}
+
+
+def _geo_reader(which):
+    """Lazily open a LOCAL MaxMind DB if the optional maxminddb module AND a DB
+    file are both present. Returns None (not an error) when they aren't."""
+    if which in _GEO_READERS:
+        return _GEO_READERS[which]
+    reader = None
+    try:
+        import maxminddb                       # optional; AEGIS stays stdlib-only without it
+        for p in _GEO_DB_PATHS.get(which, []):
+            if os.path.exists(p):
+                reader = maxminddb.open_database(p)
+                break
+    except Exception:
+        reader = None
+    _GEO_READERS[which] = reader
+    return reader
+
+
+def _looks_ip(s):
+    return bool(s) and bool(re.match(r"^\d{1,3}(\.\d{1,3}){3}$", s) or ":" in s)
+
+
+def ip_scope(ip):
+    """Finer address class than _ip_kind, number-only (no lookups): loopback /
+    private / cgnat / linklocal / multicast / global / ''."""
+    if not ip:
+        return ""
+    if ip.startswith("127.") or ip == "::1":
+        return "loopback"
+    if re.match(r"100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.", ip):
+        return "cgnat"                         # 100.64/10 — CGNAT / Tailscale mesh
+    if (ip.startswith("10.") or ip.startswith("192.168.") or
+            re.match(r"172\.(1[6-9]|2\d|3[01])\.", ip) or
+            ip.startswith("fc") or ip.startswith("fd")):
+        return "private"
+    if ip.startswith("169.254.") or ip.startswith("fe80"):
+        return "linklocal"
+    if re.match(r"(22[4-9]|23\d)\.", ip) or ip.lower().startswith("ff"):
+        return "multicast"
+    return "global"
+
+
+def geoip_lookup(ip):
+    """{scope, country, asn, org, source} — country/asn/org filled only for a
+    global IP and only from a local DB. Cached. No network, ever."""
+    if not ip:
+        return dict(scope="", country="", asn="", org="", source="")
+    if ip in _GEO_CACHE:
+        return _GEO_CACHE[ip]
+    scope = ip_scope(ip)
+    res = dict(scope=scope, country="", asn="", org="", source="offline")
+    if scope == "global":
+        cr = _geo_reader("country")
+        if cr is not None:
+            try:
+                rec = cr.get(ip) or {}
+                res["country"] = ((rec.get("country") or {}).get("iso_code")
+                                  or (rec.get("registered_country") or {}).get("iso_code") or "")
+                if res["country"]:
+                    res["source"] = "mmdb (local)"
+            except Exception:
+                pass
+        ar = _geo_reader("asn")
+        if ar is not None:
+            try:
+                rec = ar.get(ip) or {}
+                if rec.get("autonomous_system_number"):
+                    res["asn"] = f"AS{rec['autonomous_system_number']}"
+                res["org"] = rec.get("autonomous_system_organization", "") or ""
+                if res["asn"] or res["org"]:
+                    res["source"] = "mmdb (local)"
+            except Exception:
+                pass
+    _GEO_CACHE[ip] = res
+    return res
+
+
+def geoip_label(ip):
+    """One short human label for an IP, offline. '' if not an IP."""
+    if not _looks_ip(ip):
+        return ""
+    g = geoip_lookup(ip)
+    scope = g.get("scope")
+    if scope in ("loopback", "linklocal", "multicast"):
+        return scope
+    if scope == "private":
+        return "LAN / private"
+    if scope == "cgnat":
+        return "CGNAT / mesh"
+    bits = [x for x in (g.get("country"), g.get("org") or g.get("asn")) if x]
+    return " · ".join(bits) if bits else "public internet"
+
+
+def _first_public_ip(strings):
+    """First globally-routable IPv4 found in a list of strings (ports stripped)."""
+    for s in strings or []:
+        m = re.search(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b", s or "")
+        if m and ip_scope(m.group(1)) == "global":
+            return m.group(1)
+    return ""
+
+
+# ---------------------------------------------------------------------------
 # PERSISTENCE / implant audit — what auto-runs on this box (read-only)
 # ---------------------------------------------------------------------------
 # Tight: only true implant signatures (an actual malicious construct, never a
@@ -4536,6 +4657,9 @@ def _attacker_intel_print(D):
             ch = ("/".join(sorted(p["channels"])[:4])) if p["channels"] else "?"
             print(f"      {C('dim')}via AP:{RESET} {aps}  {C('dim')}ch {ch}{RESET}")
         print(f"      {C('cy')}kit:{RESET} {C('txt')}{p['tech']}{RESET}")
+        gip = _first_public_ip(list(p["macs"]) + list(p["targets"]))
+        if gip:
+            print(f"      {C('cy')}geoip:{RESET} {C('txt')}{gip} → {geoip_label(gip)}{RESET}")
         ap = p["approach"]
         acol = C("bad") if ap.get("trend") == "APPROACHING" else C("dim")
         print(f"      {C('cy')}signal:{RESET} {acol}{ap['text']}{RESET}")
@@ -4627,9 +4751,11 @@ def _threat_center_print(D):
         src = e.get("src") or e.get("bssid") or "?"
         tgt = e.get("target") or ""
         arrow = f" ━▶ {tgt}" if tgt else ""
+        gip = _first_public_ip([src, tgt])
+        geo = f"  {C('dim')}[{geoip_label(gip)}]{RESET}" if gip else ""
         print(f"    {col}{cat:<4}{RESET} {C('dim')}{_rel_age(e.get('_t')):>8}{RESET}  "
               f"{C('txt')}{_KIND_LABEL.get(kind, kind)}{RESET}  "
-              f"{C('dim')}{src}{arrow}{RESET}")
+              f"{C('dim')}{src}{arrow}{RESET}{geo}")
 
 
 def do_threat_center(state):
