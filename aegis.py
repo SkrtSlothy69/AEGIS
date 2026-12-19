@@ -3180,9 +3180,13 @@ def _airodump_scan(mon, secs, prefix):
         except Exception:
             pass
     proc = None
+    # Default airodump sweeps 2.4 GHz only; add 5 GHz (band 'a') when the card
+    # exposes any 5 GHz channel, so OMNIVIEW doesn't miss 5 GHz APs (e.g. ch149).
+    sup = _supported_channels(mon) or []
+    band = "abg" if any(c >= 36 for c in sup) else "bg"
     try:
         proc = subprocess.Popen(
-            ["airodump-ng", "--write-interval", "1", "-w", prefix,
+            ["airodump-ng", "--band", band, "--write-interval", "1", "-w", prefix,
              "--output-format", "csv", mon],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         time.sleep(secs)
