@@ -35,13 +35,20 @@ The default work directory is `~/AEGIS`. Settings are stored in
 - **Max defense:** LOCKDOWN and GO DARK, both backed by a persistent recovery
   record and reversed with **Restore**.
 - **Wi-Fi defense:** evil-twin, WPS, deauthentication, probe-request, beacon
-  flood, Karma/MANA, and handshake-harvest checks. Each ends with a severity
-  verdict and a link to the exact LANCUT attack it counters.
+  flood, Karma/MANA, handshake-harvest, and clientless-PMKID-harvest checks.
+  Each ends with a severity verdict and a link to the exact LANCUT attack it
+  counters.
 
 ### Correlation and sentinel
 
 These make AEGIS more than a set of independent checks:
 
+- **Threat Center** is one timeline of every hostile event across all four
+  domains — RF/WiFi, LAN, host/network, and physical — with per-domain counts
+  and the confirmed attack-chain count. Every detector (including SSH
+  brute-force, evil-maid USB inserts, recurring BLE stalkers, and C2/exfil
+  connections) feeds this single feed, so the correlator and dossiers cover more
+  than WiFi.
 - **Kill-chain correlation** fuses the separate detections (deauth, EAPOL,
   Karma, ARP, DHCP) into incidents and recognizes whole attack playbooks — for
   example deauth followed by a handshake burst is a capture-to-crack attempt —
@@ -53,7 +60,9 @@ These make AEGIS more than a set of independent checks:
   MAC-rotating source), activity timeline, whether they singled you out, how many
   days they keep returning (targeted vs drive-by), the toolkit inferred from
   their behaviour, a threat score, the exact counter, and — when radiotap signal
-  was captured — whether they are approaching, with a distance estimate.
+  was captured — whether they are approaching, with a distance estimate. Public
+  IPs are enriched offline with scope/country/ASN/org from a local MaxMind
+  database if one is installed — never an online lookup that would leak the IP.
 - **Baseline drift** records this host's normal fingerprint — listeners,
   critical-config hashes, persistence (units/autostart/cron), gateway MAC, LAN
   devices, and AEGIS's own script hash — then reports exactly what changed: a new
@@ -61,7 +70,9 @@ These make AEGIS more than a set of independent checks:
   MITM), or a new device. A gateway-MAC change is fed back into the correlator.
 - **Evidence bundle:** one key in the kill-chain view writes a timestamped
   incident report (text + JSON) with each incident's timeline, attribution, and
-  the live posture at export time.
+  the live posture at export time. The HTML audit report is a full forensic
+  package too — it folds in correlated attack chains, attacker dossiers, and
+  baseline-drift status alongside the posture findings.
 - **Headless `--watch`** runs all of the above on an interval with no TUI,
   desktop-notifying only when posture gets worse, drift turns HIGH, or a new
   confirmed attack chain appears.
