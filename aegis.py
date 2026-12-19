@@ -6413,7 +6413,8 @@ def _vz_snapshot(state):
             feedrows = feedrows[-6:]
     except Exception:
         pass
-    # radar blips: live BLE RSSI (+ wifi if root), else empty -> honest DEMO
+    # radar blips: live BLE RSSI (+ wifi if root), else empty — the radar then
+    # shows an honest "no live signals" message, never fabricated blips.
     blips = _vz_radar_blips(state)
     return dict(grade=sc.get("grade", "?"), h=sc.get("highs", 0), m=sc.get("meds", 0),
                 l=sc.get("lows", 0), meters=meters, wan=len(wan), cleart=cleart, c2=c2,
@@ -6670,10 +6671,14 @@ def _vzd_radar(cv, P, t, D):
         cv.text(cx+int(R*2*frac)+1, cy, lab, P["dim"], pan)
     cv.cell(cx, cy, '◉', P["ok"], pan); cv.text(cx-2, cy+1, "YOU", P["ok"], pan)
     live = D["blips"]
-    blips = live if live else [("Roku TV", -48, "BLE"), ("iPhone", -66, "BLE"),
-                               ("Espressif", -39, "WIFI"), ("Unknown", -82, "WIFI")]
-    tag = "LIVE RSSI" if live else "DEMO (power BT / sudo for live)"
-    cv.text(3, cv.h-2, "● "+tag, P["ok"] if live else P["warn"], pan)
+    # Live only — never fabricate blips. If nothing is heard, say so honestly.
+    if not live:
+        cv.text(3, cv.h-2, "● no live signals — power on Bluetooth, or run as root for WiFi",
+                P["warn"], pan)
+        cv.text(cv.w-30, 4, "(nothing on air yet)", P["dim"], pan)
+        return
+    blips = live
+    cv.text(3, cv.h-2, "● LIVE RSSI", P["ok"], pan)
     import random
     random.seed(7); sy = 4
     for (name, rssi, kind) in blips[:7]:
