@@ -2932,6 +2932,7 @@ def _pick_wifi(state, wifis):
 
 _MONITOR_ORIGINAL_MODES = {}
 _MONITOR_ORIGINAL_RFKILL = {}
+_MONITOR_ORIGINAL_NM = {}        # iface -> was NetworkManager managing it before we released it
 
 
 def _iface_rfkill(iface):
@@ -2968,6 +2969,19 @@ def _start_monitor(iface):
         if rc != 0:
             return fail(f"radio is soft-blocked; rfkill unblock failed: {err.strip() or rc}")
         time.sleep(0.2)
+    # Release the interface from NetworkManager first: otherwise NM keeps managing
+    # it — resetting it to managed, rescanning, and hopping channels — so the
+    # monitor capture hears nothing (0 beacons). Targeted + reversible: we only
+    # touch THIS interface and restore it in _stop_monitor. (hcxdumptool fends NM
+    # off on its own; our tshark/iw path does not, which is why it saw no air.)
+    _MONITOR_ORIGINAL_NM[iface] = None
+    if have("nmcli"):
+        rc, o, _ = run(["nmcli", "-g", "GENERAL.NM-MANAGED", "device", "show", iface], timeout=6)
+        was_managed = (o.strip().lower() == "yes")
+        _MONITOR_ORIGINAL_NM[iface] = was_managed
+        if was_managed:
+            run(["nmcli", "device", "set", iface, "managed", "no"], timeout=6)
+            time.sleep(0.3)
     down_rc, _, down_err = run(["ip", "link", "set", iface, "down"], timeout=8)
     if down_rc != 0:
         return fail(f"could not bring interface down: {down_err.strip() or down_rc}")
@@ -2977,17 +2991,32 @@ def _start_monitor(iface):
     up_rc, _, up_err = run(["ip", "link", "set", iface, "up"], timeout=8)
     if up_rc != 0:
         return fail(f"could not bring monitor interface up: {up_err.strip() or up_rc}")
+    # Verify it actually stuck — NM or the driver can silently flip it back. Give
+    # it a moment, then confirm; one retry before giving up with a clear reason.
+    time.sleep(0.4)
+    if _iface_mode(iface) != "monitor":
+        run(["ip", "link", "set", iface, "down"], timeout=8)
+        run(["iw", "dev", iface, "set", "type", "monitor"], timeout=8)
+        run(["ip", "link", "set", iface, "up"], timeout=8)
+        time.sleep(0.4)
+        if _iface_mode(iface) != "monitor":
+            return fail("monitor mode did not hold (interface was flipped back — "
+                        "another service may still own the radio)")
     return True, iface
 
 
 def _stop_monitor(iface):
     original = _MONITOR_ORIGINAL_MODES.pop(iface, "managed")
     rfkill_id, was_blocked = _MONITOR_ORIGINAL_RFKILL.pop(iface, (None, False))
+    was_managed = _MONITOR_ORIGINAL_NM.pop(iface, None)
     if original == "?":
         original = "managed"
     run(["ip", "link", "set", iface, "down"], timeout=8)
     run(["iw", "dev", iface, "set", "type", original], timeout=8)
     run(["ip", "link", "set", iface, "up"], timeout=8)
+    # Hand the interface back to NetworkManager if we took it (restores normal WiFi).
+    if was_managed and have("nmcli"):
+        run(["nmcli", "device", "set", iface, "managed", "yes"], timeout=6)
     if was_blocked and rfkill_id:
         run(["rfkill", "block", rfkill_id], timeout=5)
 
@@ -9067,8 +9096,14 @@ def selftest():
         monitor_calls.append(cmd)
         return 0, "", ""
 
+    def fake_mode(iface):                 # reflect the last 'iw ... set type X' seen
+        for cmd in reversed(monitor_calls):
+            if cmd[:5] == ["iw", "dev", iface, "set", "type"]:
+                return cmd[5]
+        return "managed"
+
     globals()["run"] = fake_ok
-    globals()["_iface_mode"] = lambda iface: "managed"
+    globals()["_iface_mode"] = fake_mode
     globals()["_iface_rfkill"] = lambda iface: ("2", True)
     try:
         monitor_ok, _ = _start_monitor("wlan0")
