@@ -47,6 +47,10 @@ WORKDIR_DEFAULT = os.path.join(SUITE_DIR, "data", "aegis")
 OUI_FILE = "/usr/share/hwdata/oui.txt"
 LANCUT_PATH = os.path.join(SUITE_DIR, "bin", "Aircrack panel.py")
 CHANNELS_24 = tuple(range(1, 12))
+# Common 5 GHz channels (UNII-1 + UNII-3; non-DFS, no radar wait). Many APs —
+# and the matching LANCUT attacks — live here, so a 2.4-only sweep is deaf to them.
+CHANNELS_5 = (36, 40, 44, 48, 149, 153, 157, 161, 165)
+_HOP_CACHE = {}
 
 # Diagnostics: set AEGIS_DEBUG=1 (log under the workdir) or AEGIS_DEBUG=/path/to.log
 # to record WHY a defensive `except` swallowed something. Off by default, never
@@ -2881,6 +2885,47 @@ def _iface_mode(iface):
     rc, o, _ = run(["iw", "dev", iface, "info"], timeout=5)
     m = re.search(r"type (\w+)", o)
     return m.group(1) if m else "?"
+
+
+def _supported_channels(iface):
+    """Channels this card can actually tune — 2.4 GHz plus any 5 GHz the radio and
+    regulatory domain allow — skipping disabled/no-IR entries. Falls back to the
+    2.4 GHz list if the phy can't be read, so a sweep is never left empty."""
+    try:
+        rc, o, _ = run(["iw", "dev", iface, "info"], timeout=5)
+        m = re.search(r"wiphy (\d+)", o)
+        if not m:
+            return list(CHANNELS_24)
+        rc, info, _ = run(["iw", "phy", f"phy{m.group(1)}", "info"], timeout=10)
+        chans = []
+        for line in info.splitlines():
+            mm = re.search(r"\*\s*\d+(?:\.\d+)?\s*MHz\s*\[(\d+)\]", line)
+            if mm and "disabled" not in line.lower() and "no ir" not in line.lower():
+                ch = int(mm.group(1))
+                if ch not in chans:
+                    chans.append(ch)
+        return chans or list(CHANNELS_24)
+    except Exception:
+        return list(CHANNELS_24)
+
+
+def _hop_chan(iface, i):
+    """The i-th channel to hop to for this card, across every band it supports
+    (cached). Lets the RF detectors see 5 GHz attacks, not just 2.4 GHz."""
+    chans = _HOP_CACHE.get(iface)
+    if not chans:
+        sup = _supported_channels(iface) or list(CHANNELS_24)
+        # Hop the common 2.4 + 5 GHz channels the card supports (UNII-1/3 is where
+        # most APs and attacks live); skip the many DFS channels so the sweep is
+        # fast enough to revisit the attack channel. Fall back to all-supported.
+        pref = [c for c in (CHANNELS_24 + CHANNELS_5) if c in sup]
+        chans = pref or sup
+        _HOP_CACHE[iface] = chans
+    try:
+        idx = int(i)
+    except (TypeError, ValueError):
+        idx = 0
+    return chans[idx % len(chans)]
 
 
 def _iface_channel(iface):
@@ -7061,7 +7106,7 @@ class _ThreatMonitorScreen(Screen):
                 i = 0
                 while not self._hop.is_set():
                     run(["iw", "dev", mon, "set", "channel",
-                         str(CHANNELS_24[i % len(CHANNELS_24)])], timeout=3)
+                         str(_hop_chan(mon, i))], timeout=3)
                     i += 1; self._hop.wait(0.5)
             threading.Thread(target=hopper, daemon=True).start()
         try:
@@ -7226,7 +7271,7 @@ class _DeauthWatchScreen(Screen):
                 i = 0
                 while not self._hop.is_set():
                     run(["iw", "dev", mon, "set", "channel",
-                         str(CHANNELS_24[i % len(CHANNELS_24)])], timeout=3)
+                         str(_hop_chan(mon, i))], timeout=3)
                     i += 1; self._hop.wait(0.5)
             threading.Thread(target=hopper, daemon=True).start()
         try:
@@ -7418,7 +7463,7 @@ class _EapolWatchScreen(Screen):
             i = 0
             while not self._hop.is_set():
                 run(["iw", "dev", mon, "set", "channel",
-                     str(CHANNELS_24[i % len(CHANNELS_24)])], timeout=3)
+                     str(_hop_chan(mon, i))], timeout=3)
                 i += 1; self._hop.wait(0.5)
         threading.Thread(target=hopper, daemon=True).start()
         try:
@@ -7596,7 +7641,7 @@ class _PmkidWatchScreen(Screen):
             i = 0
             while not self._hop.is_set():
                 run(["iw", "dev", mon, "set", "channel",
-                     str(CHANNELS_24[i % len(CHANNELS_24)])], timeout=3)
+                     str(_hop_chan(mon, i))], timeout=3)
                 i += 1; self._hop.wait(0.5)
         threading.Thread(target=hopper, daemon=True).start()
         # The PMKID lives in an RSN PMKID KDE; the exact field name differs by
@@ -8067,7 +8112,7 @@ class _KarmaScreen(Screen):
             i = 0
             while not self._hop.is_set():
                 run(["iw", "dev", mon, "set", "channel",
-                     str(CHANNELS_24[i % len(CHANNELS_24)])], timeout=3)
+                     str(_hop_chan(mon, i))], timeout=3)
                 i += 1; self._hop.wait(0.75)
         threading.Thread(target=hopper, daemon=True).start()
         try:
