@@ -4164,6 +4164,57 @@ def _killchain_print_once(D):
         print(f"      {C('ok')}defense:{RESET} {C('dim')}{i['defense']}{RESET}")
 
 
+def _write_incident_bundle(state, D):
+    """One-key, evidence-grade incident export: a timestamped .txt + .json with
+    every correlated incident (timeline + attribution) and the live system
+    posture at export time. Honest forensics — only real logged events."""
+    wd = state["settings"].get("workdir", WORKDIR_DEFAULT)
+    try:
+        os.makedirs(wd, exist_ok=True)
+    except Exception:
+        return ""
+    ts = datetime.now().strftime("%Y-%m-%d_%H%M%S")
+    base = os.path.join(wd, f"aegis_incident_{ts}")
+    caps = state.get("caps") or {}
+    try:
+        sc = _grade_now(caps)
+    except Exception:
+        sc = {}
+    incidents = (D or {}).get("incidents", [])
+    payload = dict(generated=datetime.now().isoformat(timespec="seconds"),
+                   host=socket.gethostname(), grade=sc.get("grade"),
+                   score=sc.get("score"), incidents=incidents)
+    try:
+        with open(base + ".json", "w") as f:
+            json.dump(payload, f, indent=2)
+        with open(base + ".txt", "w") as f:
+            f.write(f"AEGIS incident bundle  {payload['generated']}\n")
+            f.write(f"host: {payload['host']}   posture: grade {sc.get('grade','?')} "
+                    f"(score {sc.get('score','?')})\n")
+            f.write("=" * 64 + "\n\n")
+            if not incidents:
+                f.write("No correlated incidents at export time.\n")
+            for i in incidents:
+                f.write(f"[{i['verdict']}] {i['name']}  "
+                        f"confidence {int(i['confidence']*100)}%\n")
+                f.write(f"  stages present: {', '.join(i['stages_present']) or '-'} "
+                        f"(of {', '.join(i['stages_total'])})\n")
+                f.write(f"  attackers: {', '.join(i['attackers']) or 'unattributed'}\n")
+                f.write(f"  targets:   {', '.join(i['targets']) or 'broadcast/you'}\n")
+                if i['bssids']:
+                    f.write(f"  BSSIDs:    {', '.join(i['bssids'])}\n")
+                if i['essids']:
+                    f.write(f"  SSIDs:     {', '.join(i['essids'])}\n")
+                f.write(f"  defense:   {i['defense']}\n")
+                f.write("  timeline:\n")
+                for e in i["timeline"]:
+                    f.write(f"    {e['ts']}  {e['kind']:<10} {e.get('src','')}  {e.get('detail','')}\n")
+                f.write("\n")
+        return base + ".txt"
+    except Exception:
+        return ""
+
+
 def do_killchain(state):
     if not _TTY:
         clear(); banner(); _bar("KILL-CHAIN CORRELATION", "attacks fused into incidents", accent="bad")
@@ -4171,6 +4222,15 @@ def do_killchain(state):
         return
     scr = _KillChainScreen(state)
     scr.run()
+    if getattr(scr, "export", False):
+        path = _write_incident_bundle(state, _killchain_collect(state))
+        clear(); banner(); _bar("INCIDENT BUNDLE", "evidence export", accent="pu")
+        if path:
+            print(f"\n  {C('ok')}saved incident bundle:{RESET} {path}")
+            print(f"  {C('dim')}  + a machine-readable .json alongside it{RESET}")
+        else:
+            print(f"\n  {C('bad')}could not write the bundle.{RESET}")
+        ask(f"\n{C('dim')}enter…{RESET}")
     if getattr(scr, "jump", None):
         scr.jump(state)
 
@@ -4270,6 +4330,15 @@ def _fingerprint(caps):
         h = _hash_file(os.path.expanduser(p))
         if h:
             files[p] = h
+    # self-integrity: fold AEGIS's own script into the baseline so tampering with
+    # the defender itself shows up as drift (an evil-maid who nukes your panel is
+    # caught). Legit updates: just press [u] to re-baseline.
+    try:
+        selfh = _hash_file(os.path.abspath(__file__))
+        if selfh:
+            files["AEGIS self (this script)"] = selfh
+    except Exception:
+        pass
     return dict(ts=datetime.now().isoformat(timespec="seconds"),
                 listeners=sorted(_listeners_set()),
                 files=files,
@@ -4571,6 +4640,86 @@ def scheduled_scan():
     print(f"[aegis --scan] {datetime.now().isoformat(timespec='seconds')} "
           f"grade {sc['grade']} score {sc['score']} ({sc['highs']}H/{sc['meds']}M/{sc['lows']}L)")
     return sc
+
+
+def _watch_cycle(settings, prev):
+    """One sentinel pass (headless): re-audit, baseline-drift, correlate. Returns
+    a status dict and mutates `prev` (score + seen incident signatures). Factored
+    out so the loop stays thin and each pass is independently testable."""
+    prev = prev if prev is not None else {}
+    caps = probe_capabilities()
+    state = dict(settings=(settings or load_settings()), caps=caps, changes=[])
+    grouped, _t = run_all_audits(caps, parallel=True)
+    sc = scorecard([f for _, fs in grouped for f in fs])
+    if prev.get("score") is not None and sc["score"] > prev["score"]:
+        notify(state, "⚠ AEGIS: posture worse",
+               f"grade {sc['grade']} (score {sc['score']}, was {prev['score']})")
+    record_history(state, sc, grouped)
+    prev["score"] = sc["score"]
+    drift = "baseline:init"
+    try:
+        bf = _baseline_file(state)
+        old = None
+        try:
+            with open(bf) as f:
+                old = json.load(f)
+        except Exception:
+            old = None
+        if not old:
+            os.makedirs(os.path.dirname(bf), exist_ok=True)
+            with open(bf, "w") as f:
+                json.dump(_fingerprint(caps), f)
+        else:
+            diff = _baseline_diff(old, _fingerprint(caps))
+            sev = _drift_severity(diff)
+            drift = f"drift:{sev}"
+            if sev == "HIGH":
+                notify(state, "⚠ AEGIS: baseline drift",
+                       "HIGH drift — new listener / config / MITM", urgent=True)
+                if diff["gateway_changed"]:
+                    _log_attack(state, "arp", src=diff["gateway_new"].get("mac", ""),
+                                target=diff["gateway_new"].get("gw", ""),
+                                detail="gateway MAC changed vs baseline (watch)")
+    except Exception as e:
+        _dbg(f"watch baseline: {e}"); drift = "drift:err"
+    D = _killchain_collect(state)
+    seen = prev.setdefault("sigs", set())
+    new_conf = 0
+    for inc in D["incidents"]:
+        if inc["verdict"] != "CONFIRMED":
+            continue
+        sig = f"{inc['playbook']}|{','.join(inc['attackers'])}|{','.join(inc['bssids'])}"
+        if sig not in seen:
+            seen.add(sig); new_conf += 1
+            notify(state, "⚠ AEGIS: attack chain",
+                   f"{inc['name']} ({int(inc['confidence']*100)}%)", urgent=True)
+    return dict(grade=sc["grade"], score=sc["score"], drift=drift,
+                incidents=D["nincidents"], confirmed=D["confirmed"], new_conf=new_conf)
+
+
+def watch_mode(interval=300):
+    """Headless sentinel — no TUI. Periodically re-audits, checks baseline drift,
+    and correlates attacks, desktop-notifying on anything that got worse or any
+    new confirmed attack chain. For leaving AEGIS running on a cyberdeck/phone
+    feeding alerts to the desktop. Ctrl-C to stop."""
+    settings = load_settings()
+    os.makedirs(settings.get("workdir", WORKDIR_DEFAULT), exist_ok=True)
+    interval = max(30, int(interval))
+    print(f"[aegis --watch] sentinel started · every {interval}s · Ctrl-C to stop")
+    prev = {"score": None}
+    try:
+        while True:
+            try:
+                st = _watch_cycle(settings, prev)
+                print(f"[aegis --watch] {datetime.now().isoformat(timespec='seconds')} "
+                      f"grade {st['grade']} score {st['score']} · {st['drift']} · "
+                      f"incidents {st['incidents']} ({st['confirmed']} confirmed, "
+                      f"+{st['new_conf']} new)")
+            except Exception as e:
+                print(f"[aegis --watch] cycle error: {e}")
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        print("\n[aegis --watch] stopped.")
 
 
 def do_schedule(state):
@@ -7178,15 +7327,20 @@ class _KillChainScreen(Screen):
     help_lines = ("CONFIRMED = full attack playbook recognized",
                   "MULTI = several attack types together",
                   "stage chips: ✓ seen · · not seen",
-                  "a  open the raw attack log")
+                  "a  open the raw attack log",
+                  "e  export an evidence bundle")
 
     def __init__(self, state, **kw):
         super().__init__(state, **kw)
         self.jump = None
+        self.export = False
 
     def on_key(self, k):
         if k in ("a", "A"):
             self.jump = do_attack_log
+            return "quit"
+        if k in ("e", "E"):
+            self.export = True
             return "quit"
         return None
 
@@ -7194,7 +7348,7 @@ class _KillChainScreen(Screen):
         confirmed = D["confirmed"] if D else 0
         accent = P["bad"] if confirmed else P["acc"]
         cv.gtext(2, 0, "▚▚ KILL-CHAIN CORRELATION", accent, P["bad"])
-        cv.text(31, 0, "attacks fused into incidents · ? help · a log · q", P["dim"])
+        cv.text(31, 0, "fused incidents · ? help · a log · e export · q", P["dim"])
         if D is None:
             cv.text(2, 3, "correlating attack events…", P["dim"]); return
         cv.text(2, 2, f"{D['nincidents']} incident(s)", P["txt"])
@@ -8214,6 +8368,17 @@ def main():
 if __name__ == "__main__":
     if "--scan" in sys.argv:
         scheduled_scan()
+        sys.exit(0)
+    _watch = [a for a in sys.argv if a == "--watch" or a.startswith("--watch=")]
+    if _watch:
+        _iv = 300
+        for _a in _watch:
+            if "=" in _a:
+                try:
+                    _iv = int(_a.split("=", 1)[1])
+                except Exception:
+                    pass
+        watch_mode(_iv)
         sys.exit(0)
     if "--selftest" in sys.argv:
         sys.exit(0 if selftest() else 1)
