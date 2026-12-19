@@ -16,6 +16,8 @@ python3 aegis.py             # host audit and user-level monitors
 sudo python3 aegis.py        # Wi-Fi monitor-mode defenses and hardening
 python3 aegis.py --selftest  # deterministic checks + read-only live smoke test
 python3 aegis.py --scan      # one non-interactive audit for a scheduler
+python3 aegis.py --watch     # headless sentinel: re-audit + drift + correlate, alert on change
+python3 aegis.py --watch=600 # same, custom interval in seconds (default 300)
 ```
 
 The default work directory is `~/AEGIS`. Settings are stored in
@@ -33,7 +35,34 @@ The default work directory is `~/AEGIS`. Settings are stored in
 - **Max defense:** LOCKDOWN and GO DARK, both backed by a persistent recovery
   record and reversed with **Restore**.
 - **Wi-Fi defense:** evil-twin, WPS, deauthentication, probe-request, beacon
-  flood, Karma/MANA, and handshake-harvest checks.
+  flood, Karma/MANA, and handshake-harvest checks. Each ends with a severity
+  verdict and a link to the exact LANCUT attack it counters.
+
+### Correlation and sentinel
+
+These make AEGIS more than a set of independent checks:
+
+- **Kill-chain correlation** fuses the separate detections (deauth, EAPOL,
+  Karma, ARP, DHCP) into incidents and recognizes whole attack playbooks — for
+  example deauth followed by a handshake burst is a capture-to-crack attempt —
+  clustered by shared attacker/BSSID/target even when per-frame MACs are
+  spoofed, with a confidence verdict. It reasons only over events that were
+  actually logged.
+- **Baseline drift** records this host's normal fingerprint — listeners,
+  critical-config hashes, persistence (units/autostart/cron), gateway MAC, LAN
+  devices, and AEGIS's own script hash — then reports exactly what changed: a new
+  listener, a tampered config, new persistence, a swapped gateway MAC (possible
+  MITM), or a new device. A gateway-MAC change is fed back into the correlator.
+- **Evidence bundle:** one key in the kill-chain view writes a timestamped
+  incident report (text + JSON) with each incident's timeline, attribution, and
+  the live posture at export time.
+- **Headless `--watch`** runs all of the above on an interval with no TUI,
+  desktop-notifying only when posture gets worse, drift turns HIGH, or a new
+  confirmed attack chain appears.
+
+The full OPSEC audit runs its checks in parallel, shows per-check timing and a
+delta against the previous run, and offers one-key application of the top fixes.
+`?` help is searchable by keyword.
 
 The symbols beside menu items are deliberate:
 
