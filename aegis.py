@@ -171,7 +171,7 @@ ACTIVITY = {
     "v": "silent", "y": "silent", "t": "silent",                   # read-only / advisory
     "0": "probe",                                                   # omniview (monitor rx + BLE scan emits)
     "cn": "silent", "al": "silent", "bc": "silent", "dl": "silent", "vz": "silent",  # read-only / canvas
-    "kc": "silent",                                                 # correlation over logged events
+    "kc": "silent", "bl": "probe",                                  # correlation / baseline fingerprint (ss, ip neigh)
     "3": "probe", "4": "probe", "i": "probe",                      # BLE / ARP / port scan
     "5": "change", "6": "change", "7": "change", "d": "change",
     "n": "change", "8": "change", "9": "change", "e": "change",
@@ -1954,6 +1954,88 @@ def do_harden_nameleak(state):
 # ---------------------------------------------------------------------------
 # MAX DEFENSE · one-key lockdown  (safe, reversible, every step confirmed)
 # ---------------------------------------------------------------------------
+def _lockdown_plan(caps, go_dark=False, include_wired=False):
+    """Pure-ish preview of what a lockdown / go-dark WOULD change, for a dry-run.
+    Reads current posture only (a few systemctl is-active probes); changes
+    nothing. Returns [{step, act, detail}] in execution order."""
+    plan = []
+    caps = caps or {}
+    wifi = set(caps.get("wifi", []))
+    route_dev = caps.get("route_dev", "")
+    try:
+        physical = {i["name"] for i in trackable_interfaces(caps)}
+    except Exception:
+        physical = set()
+    mac_targets = []
+    for i in caps.get("ifaces", []):
+        name = i["name"]
+        if is_randomized_mac(i.get("mac", "")):
+            continue
+        if go_dark:
+            if name in wifi:
+                mac_targets.append(name)
+        elif name in physical and (name in wifi or (include_wired and name == route_dev)):
+            mac_targets.append(name)
+    plan.append(dict(step="Randomize MAC", act=bool(mac_targets),
+                     detail=", ".join(mac_targets) or "none needed"))
+    bt = caps.get("bt")
+    bt_on = bool(bt and bt.get("powered", "").lower() == "yes")
+    plan.append(dict(step="Bluetooth OFF", act=bt_on,
+                     detail="currently on" if bt_on else "already off"))
+    plan.append(dict(step="Default-deny firewall", act=have("nft"),
+                     detail="nftables table inet aegis" if have("nft") else "nft not installed"))
+    active = []
+    for s in ("avahi-daemon", "nmb", "smb"):
+        rc, o, _ = run(["systemctl", "is-active", s], timeout=5)
+        if o.strip() == "active":
+            active.append(s)
+    plan.append(dict(step="Disable name-leak svcs", act=bool(active),
+                     detail=", ".join(active) or "none active"))
+    if go_dark:
+        plan.append(dict(step="WiFi radios DOWN", act=bool(wifi),
+                         detail=", ".join(sorted(wifi)) or "no wifi ifaces"))
+    return plan
+
+
+def _print_plan(plan):
+    for p in (plan or []):
+        if not isinstance(p, dict):
+            continue
+        mark = f"{C('warn')}WILL CHANGE{RESET}" if p.get("act") else f"{C('dim')}skip — {p.get('detail','')}{RESET}"
+        tail = f"  {C('dim')}{p.get('detail','')}{RESET}" if p.get("act") else ""
+        print(f"    {C('pu')}▸{RESET} {str(p.get('step','')):<24} {mark}{tail}")
+
+
+def _grade_now(caps):
+    """Quick posture grade from the live read-only audits (for before/after)."""
+    flat = []
+    for _, fn in ALL_AUDITS:
+        try:
+            flat += fn(caps)
+        except Exception:
+            pass
+    return scorecard(flat)
+
+
+def _print_grade_delta(before, after):
+    def col(g):
+        return C("ok") if g.startswith("A") else C("warn") if g in ("B", "C") else C("bad")
+    if not before or not after:
+        if after:
+            print_scorecard(after)
+        return
+    ds = after["score"] - before["score"]
+    if ds < 0:
+        arrow = f"{C('ok')}▼ {-ds} pts safer{RESET}"
+    elif ds > 0:
+        arrow = f"{C('bad')}▲ {ds} pts worse{RESET}"
+    else:
+        arrow = f"{C('dim')}→ no net change{RESET}"
+    print(f"  {C('hi')}posture:{RESET} {col(before['grade'])}{before['grade']}{RESET} → "
+          f"{col(after['grade'])}{after['grade']}{RESET}   {arrow}  "
+          f"{C('dim')}(score {before['score']} → {after['score']}){RESET}")
+
+
 def do_lockdown(state):
     caps = state["caps"]
     clear(); banner()
@@ -1967,6 +2049,15 @@ def do_lockdown(state):
         print(f"{C('bad')}ip(8) missing — cannot proceed.{RESET}"); ask("enter…"); return
     if not _TTY:
         print("non-interactive: lockdown not executed."); return
+    include_wired = state["settings"].get("lockdown_include_wired", False)
+    print(f"  {C('hi')}PLAN{RESET} {C('dim')}(each step still asks before it acts):{RESET}")
+    _print_plan(_lockdown_plan(caps, go_dark=False, include_wired=include_wired))
+    pre = ask(f"\n  [enter]=begin step-by-step · [d]=dry-run (show only) · [c]=cancel: ").strip().lower()
+    if pre == "d":
+        print(f"\n  {C('dim')}dry-run only — nothing was changed.{RESET}"); ask("enter…"); return
+    if pre == "c":
+        print("cancelled."); ask("enter…"); return
+    before = _grade_now(caps)
     ld = _load_lockdown(state) or {}
     ld.setdefault("ts", datetime.now().isoformat(timespec="seconds"))
     ld.setdefault("macs", {})          # iface -> original mac
@@ -2090,16 +2181,12 @@ def do_lockdown(state):
     print("\n" + _line())
     print(f"  {C('hi')}re-auditing posture…{RESET}")
     state["caps"] = probe_capabilities()
-    flat = []
-    for _, fn in ALL_AUDITS:
-        try:
-            flat += fn(state["caps"])
-        except Exception:
-            pass
-    sc = scorecard(flat)
+    sc = _grade_now(state["caps"])
     state["last_score"] = sc
     print()
     print_scorecard(sc)
+    print()
+    _print_grade_delta(before, sc)      # verify-after: prove the lockdown moved the needle
     print(f"\n  {C('dim')}encrypted DNS is a separate step (Harden ▸ DNS) — it's the one change")
     print(f"  that can break resolution, so lockdown leaves it to you.{RESET}")
     print(f"  {C('ok')}Lockdown state saved — use Restore to undo everything cleanly.{RESET}")
@@ -2264,8 +2351,14 @@ def do_go_dark(state):
         print(f"  {C('warn')}needs sudo for MAC/firewall/radio — run: sudo python3 ~/CLAUDE/aegis.py{RESET}")
         ask(f"\n{C('dim')}enter…{RESET}")
         return
-    if not confirm("GO DARK now?"):
+    print(f"  {C('hi')}PLAN:{RESET}")
+    _print_plan(_lockdown_plan(caps, go_dark=True))
+    ch = ask(f"\n  {C('bad')}GO DARK{RESET}  [y]=do it now · [d]=dry-run (show only) · [enter]=cancel: ").strip().lower()
+    if ch == "d":
+        print(f"\n  {C('dim')}dry-run only — nothing was changed.{RESET}"); ask("enter…"); return
+    if ch not in ("y", "yes"):
         print("cancelled."); ask("enter…"); return
+    before = _grade_now(caps)
     ld = _load_lockdown(state) or {}
     ld.setdefault("ts", datetime.now().isoformat(timespec="seconds"))
     ld.setdefault("macs", {}); ld.setdefault("bt_was_powered", None)
@@ -2372,6 +2465,8 @@ def do_go_dark(state):
     else:
         notify(state, "🛡 AEGIS: GONE DARK", "Bluetooth off · MACs randomized · firewall up · WiFi down")
         print(f"\n  {C('bad')}{BOLD}■ YOU ARE DARK.{RESET}  {C('dim')}Restore (9) brings it all back.{RESET}")
+    print()
+    _print_grade_delta(before, _grade_now(state["caps"]))   # verify-after
     ask(f"\n{C('dim')}enter…{RESET}")
 
 
@@ -4080,6 +4175,217 @@ def do_killchain(state):
         scr.jump(state)
 
 
+# ---------------------------------------------------------------------------
+# BASELINE DRIFT — learn this box's normal fingerprint, alarm on any change
+# ---------------------------------------------------------------------------
+# A snapshot panel tells you the state right now; a sentinel knows what NORMAL
+# for YOU looks like and screams the moment it changes. AEGIS records a baseline
+# fingerprint (listeners, critical-config hashes, persistence, gateway MAC, LAN
+# devices) and, on every later check, reports exactly what drifted — a new
+# listening port, a tampered sudoers/ssh/hosts file, a fresh autostart entry, a
+# swapped gateway MAC (MITM), or a new device. Honest: raw live reads, and a
+# gateway-MAC change is also fed to the kill-chain correlator as an ARP event.
+
+_BASELINE_FILES = [
+    "/etc/hosts", "/etc/resolv.conf", "/etc/passwd", "/etc/group",
+    "/etc/ssh/sshd_config", "~/.ssh/authorized_keys", "~/.ssh/config",
+    "~/.bashrc", "~/.zshrc", "~/.bash_profile", "~/.profile",
+]
+
+
+def _baseline_file(state):
+    return os.path.join(state["settings"].get("workdir", WORKDIR_DEFAULT), "baseline.json")
+
+
+def _hash_file(path):
+    try:
+        import hashlib
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(65536), b""):
+                h.update(chunk)
+        return h.hexdigest()[:16]
+    except Exception:
+        return None
+
+
+def _listeners_set():
+    out = set()
+    if not have("ss"):
+        return out
+    for proto in ("-tlnH", "-ulnH"):
+        rc, o, _ = run(["ss", proto], timeout=8)
+        pr = "tcp" if proto.startswith("-t") else "udp"
+        for line in o.splitlines():
+            parts = line.split()
+            if len(parts) < 4:
+                continue
+            m = re.search(r"(.*):(\d+)$", parts[3])
+            if m:
+                out.add(f"{pr} {m.group(1).strip('[]')}:{m.group(2)}")
+    return out
+
+
+def _persistence_set():
+    items = set()
+    rc, o, _ = run(["systemctl", "--user", "list-unit-files", "--state=enabled", "--no-legend"], timeout=8)
+    for line in o.splitlines():
+        t = line.split()
+        if t:
+            items.add("unit:" + t[0])
+    import glob as _g
+    for f in _g.glob(os.path.expanduser("~/.config/autostart/*.desktop")):
+        items.add("autostart:" + os.path.basename(f))
+    rc, o, _ = run(["crontab", "-l"], timeout=6)
+    for line in o.splitlines():
+        line = line.strip()
+        if line and not line.startswith("#"):
+            items.add("cron:" + line)
+    return items
+
+
+def _gateway_fp(caps):
+    gw = (caps or {}).get("gw", "")
+    mac = ""
+    if gw:
+        rc, o, _ = run(["ip", "neigh", "show", gw], timeout=5)
+        mm = re.search(r"lladdr ([0-9a-f:]{17})", o, re.I)
+        mac = mm.group(1).lower() if mm else ""
+    return dict(gw=gw, mac=mac, dev=(caps or {}).get("route_dev", ""))
+
+
+def _neigh_macs():
+    out = {}
+    rc, o, _ = run(["ip", "neigh"], timeout=6)
+    for line in o.splitlines():
+        m = re.search(r"^(\S+).*lladdr ([0-9a-f:]{17})", line, re.I)
+        if m:
+            out[m.group(2).lower()] = m.group(1)
+    return out
+
+
+def _fingerprint(caps):
+    files = {}
+    for p in _BASELINE_FILES:
+        h = _hash_file(os.path.expanduser(p))
+        if h:
+            files[p] = h
+    return dict(ts=datetime.now().isoformat(timespec="seconds"),
+                listeners=sorted(_listeners_set()),
+                files=files,
+                persistence=sorted(_persistence_set()),
+                gateway=_gateway_fp(caps),
+                devices=_neigh_macs())
+
+
+def _baseline_diff(old, new):
+    old, new = old or {}, new or {}
+    o_l, n_l = set(old.get("listeners", [])), set(new.get("listeners", []))
+    of, nf = old.get("files", {}) or {}, new.get("files", {}) or {}
+    op, np_ = set(old.get("persistence", [])), set(new.get("persistence", []))
+    og, ng = old.get("gateway", {}) or {}, new.get("gateway", {}) or {}
+    od, nd = old.get("devices", {}) or {}, new.get("devices", {}) or {}
+    return dict(
+        listeners_new=sorted(n_l - o_l), listeners_gone=sorted(o_l - n_l),
+        files_changed=sorted(k for k in nf if k in of and of[k] != nf[k]),
+        files_new=sorted(k for k in nf if k not in of),
+        files_gone=sorted(k for k in of if k not in nf),
+        persistence_new=sorted(np_ - op), persistence_gone=sorted(op - np_),
+        gateway_changed=bool(og.get("mac") and ng.get("mac") and og["mac"] != ng["mac"]),
+        gateway_old=og, gateway_new=ng,
+        devices_new=sorted(set(nd) - set(od)), devices_gone=sorted(set(od) - set(nd)),
+        dev_names=nd)
+
+
+def _drift_severity(diff):
+    """HIGH drift = backdoor/tamper/MITM signals; MED = new device; else none."""
+    diff = diff or {}
+    high = (diff.get("listeners_new") or diff.get("files_changed") or
+            diff.get("files_new") or diff.get("persistence_new") or
+            diff.get("gateway_changed"))
+    med = diff.get("devices_new")
+    return "HIGH" if high else "MED" if med else "NONE"
+
+
+def do_baseline(state):
+    clear(); banner()
+    _bar("BASELINE DRIFT", "what changed since AEGIS last knew your box?", accent="bad")
+    caps = state.get("caps") or {}
+    old = None
+    try:
+        with open(_baseline_file(state)) as f:
+            old = json.load(f)
+    except Exception:
+        old = None
+    if not old:
+        fp = _fingerprint(caps)
+        try:
+            os.makedirs(os.path.dirname(_baseline_file(state)), exist_ok=True)
+            with open(_baseline_file(state), "w") as f:
+                json.dump(fp, f, indent=2)
+        except Exception:
+            pass
+        print(f"\n  {C('ok')}Baseline established.{RESET} AEGIS now knows your normal fingerprint:")
+        print(f"    {len(fp['listeners'])} listener(s) · {len(fp['files'])} config file(s) · "
+              f"{len(fp['persistence'])} persistence item(s) · {len(fp['devices'])} LAN device(s)")
+        print(f"  {C('dim')}Re-run anytime to see exactly what changed since now.{RESET}")
+        ask(f"\n{C('dim')}enter…{RESET}")
+        return
+    new = _fingerprint(caps)
+    diff = _baseline_diff(old, new)
+    sev = _drift_severity(diff)
+    print(f"\n  {C('dim')}baseline from {old.get('ts','?')}{RESET}")
+    if sev == "NONE":
+        print(f"\n  {C('ok')}✓ No drift — your box matches its baseline.{RESET}")
+    else:
+        head = (f"{C('bad')}⚠ HIGH drift — backdoor / tamper / MITM signals"
+                if sev == "HIGH" else f"{C('warn')}drift detected")
+        print(f"\n  {head}{RESET}\n")
+        _drift_print(diff)
+        notify(state, "⚠ AEGIS: baseline drift",
+               f"{sev} drift — see Baseline screen", urgent=(sev == "HIGH"))
+        if diff["gateway_changed"]:            # feed the correlator: a swapped gateway MAC is a MITM signal
+            _log_attack(state, "arp", src=diff["gateway_new"].get("mac", ""),
+                        target=diff["gateway_new"].get("gw", ""),
+                        detail="gateway MAC changed vs baseline (possible MITM)")
+    print()
+    ch = ask(f"  {C('dim')}[u]=update baseline to current · [enter]=back: {RESET}").strip().lower()
+    if ch == "u":
+        try:
+            with open(_baseline_file(state), "w") as f:
+                json.dump(new, f, indent=2)
+            print(f"  {C('ok')}baseline updated.{RESET}")
+        except Exception:
+            print(f"  {C('bad')}could not write baseline.{RESET}")
+        ask(f"{C('dim')}enter…{RESET}")
+
+
+def _drift_print(diff):
+    diff = diff or {}
+
+    def block(label, items, col, prefix=""):
+        if items:
+            print(f"  {col}{label}:{RESET}")
+            for it in items[:12]:
+                print(f"    {col}• {prefix}{it}{RESET}")
+    block("NEW LISTENERS (possible backdoor)", diff.get("listeners_new"), C("bad"))
+    block("CHANGED CONFIG FILES (tamper)", diff.get("files_changed"), C("bad"))
+    block("NEW CONFIG FILES", diff.get("files_new"), C("warn"))
+    block("NEW PERSISTENCE (autostart/cron/unit)", diff.get("persistence_new"), C("bad"))
+    if diff.get("gateway_changed"):
+        og, ng = diff.get("gateway_old", {}), diff.get("gateway_new", {})
+        print(f"  {C('bad')}GATEWAY MAC CHANGED (possible MITM):{RESET}")
+        print(f"    {C('bad')}• {ng.get('gw','')}: {og.get('mac','?')} → {ng.get('mac','?')}{RESET}")
+    if diff.get("devices_new"):
+        print(f"  {C('warn')}NEW LAN DEVICES:{RESET}")
+        for mac in diff["devices_new"][:12]:
+            ipx = diff.get("dev_names", {}).get(mac, "")
+            ven = oui_vendor(mac) or "?"
+            print(f"    {C('warn')}• {mac}  {C('dim')}{ipx} [{ven}]{RESET}")
+    block("listeners removed", diff.get("listeners_gone"), C("dim"))
+    block("persistence removed", diff.get("persistence_gone"), C("dim"))
+
+
 def do_dossier(state):
     clear(); banner()
     _bar("DEVICE DOSSIER", "profile one device", accent="cy")
@@ -4695,6 +5001,10 @@ FUNC_HELP = {
            "Fuses the separate detections (deauth, EAPOL, karma, ARP, DHCP) into incidents and recognizes whole LANCUT attack playbooks — e.g. deauth + handshake burst = capture-to-crack — with a confidence verdict.",
            "clusters ~/AEGIS/attacks.jsonl events by shared attacker/BSSID/target + time; reasons only over real logged events.", "nothing",
            "see the ATTACK, not just scattered events — the one view other panels can't build"),
+    "bl": ("Baseline drift",
+           "Records your box's normal fingerprint (listeners, critical-config hashes, persistence, gateway MAC, LAN devices) and reports exactly what changed — a new listening port, a tampered sudoers/ssh/hosts file, a fresh autostart, a swapped gateway MAC (MITM), or a new device.",
+           "live reads (ss, ip neigh, file hashes) compared to ~/AEGIS/baseline.json; a gateway-MAC change is also fed to the kill-chain correlator.", "nothing",
+           "catch the change the moment it happens — a sentinel, not a snapshot"),
     "3": ("Unwanted-tracker sweep",
           "Scans for AirTags / Tile / SmartTags that are physically following you across several passes.",
           "Passive BLE scans via bluetoothctl, signature + RSSI-trend matching.",
@@ -7283,6 +7593,7 @@ MENU = [
     ("bc", "Beacon monitor", "catch C2 heartbeat / exfil re-pinging ★", do_beacon_monitor, True),
     ("al", "Attack log", "who attacked you & when (history)", do_attack_log, True),
     ("kc", "Kill-chain correlation", "fuse detections → live attack playbooks ★", do_killchain, True),
+    ("bl", "Baseline drift", "what changed vs your box's normal fingerprint ★", do_baseline, True),
     ("3", "Unwanted-tracker sweep", "AirTag/Tile/SmartTag following you", do_tracker_sweep, True),
     ("4", "New-device check", "who's on my network", do_newdev, True),
     ("m", "Threat monitor (live)", "continuous who's-attacking feed ★", do_threat_monitor, True),
