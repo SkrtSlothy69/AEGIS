@@ -164,7 +164,7 @@ DEFAULT_SETTINGS = {
 #   change = alters your system state (harden / lockdown / restore)
 ACTIVITY = {
     "1": "silent", "2": "silent", "c": "silent", "s": "silent", "?": "silent",
-    "x": "silent", "r": "silent", "p": "silent", "w": "silent",   # passive RX monitor
+    "x": "silent", "r": "silent", "p": "silent", "w": "silent", "pk": "silent",  # passive RX monitor
     "m": "silent", "g": "silent", "l": "silent", "h": "silent", "j": "silent",
     "f": "silent", "z": "silent", "u": "silent", "b": "silent",    # passive / read-only / offline
     "k": "silent", "a": "silent", "o": "silent",                   # passive monitor / config
@@ -5026,6 +5026,80 @@ def _eapol_watch_summary(state, D, secs):
         print(f"  {C('ok')}defense: WPA3/SAE (no capturable 4-way PSK) + a strong passphrase.{RESET}")
 
 
+def do_pmkid_watch(state):
+    clear(); banner()
+    _bar("PMKID-HARVEST DETECTOR", "clientless PMKID grab in progress? (counter to LANCUT PMKID)", accent="bad")
+    wifis, err = _wifi_gate(state)
+    if not wifis:
+        print(f"\n  {C('warn')}{err}{RESET}"); ask(f"\n{C('dim')}enter…{RESET}"); return
+    if not have("tshark"):
+        print(f"\n  {C('bad')}tshark not installed.{RESET}"); ask("enter…"); return
+    if not _TTY:
+        print("non-interactive: not run."); return
+    iface = _pick_wifi(state, wifis)
+    secs = state["settings"].get("wifi_watch_secs", 25)
+    print(f"\n  monitor on {iface}, live for {secs}s  (+ extends · q stops early).")
+    print("  A PMKID attack (hcxdumptool / LANCUT do_pmkid) is CLIENTLESS — it needs")
+    print("  no deauth. It associates to APs to solicit the PMKID from the first key")
+    print("  frame. Signature: one station associating/authenticating to several APs,")
+    print("  and EAPOL M1 frames carrying a PMKID.\n")
+    ok, mon = _start_monitor(iface)
+    if not ok:
+        print(f"  {C('bad')}monitor mode failed.{RESET}"); ask("enter…"); return
+    scr = _PmkidWatchScreen(state, mon, iface, secs)
+    scr.run()                                 # flicker-free live capture on the engine
+    _pmkid_watch_summary(state, scr.data(), secs)
+    ask(f"\n{C('dim')}enter…{RESET}")
+
+
+def _pmkid_watch_summary(state, D, secs):
+    """Honest post-run verdict for the PMKID-harvest detector. A harvester is one
+    station associating/authing to several BSSIDs (clientless PMKID sweep); M1
+    frames with a PMKID are the material itself. Normal roaming can look similar
+    at low volume — the attack signal is MANY APs from one station."""
+    print(_line())
+    if not D:
+        print(f"  {C('warn')}watch ended before any capture window ran.{RESET}"); return
+    if D.get("err"):
+        print(f"  {C('bad')}capture failed: {D['err']}{RESET}")
+        print(f"  {C('dim')}No verdict is possible until tshark can capture.{RESET}")
+        return
+    el = max(1, int(D.get("elapsed", secs)))
+    pmkids = D.get("pmkids", 0)
+    harvesters = D.get("harvesters", [])      # worst-first: station hitting many APs
+    if not harvesters and not pmkids:
+        print(f"  {C('ok')}No PMKID-harvest pattern seen this window.{RESET}")
+        if not D.get("beacons", 0):
+            print(f"  {C('dim')}Also 0 beacons heard — verify monitor mode / range / channel;")
+            print(f"  that makes this inconclusive, not an all-clear.{RESET}")
+        else:
+            print(f"  {C('dim')}({D.get('assoc', 0)} assoc/auth frames seen — normal join traffic.){RESET}")
+        _wifi_footer("OK", "no clientless PMKID sweep detected on air this window.", "PMKID")
+        return
+    worst = harvesters[0] if harvesters else None
+    hot = pmkids > 0 or (worst and worst["aps"] >= 3)
+    head = f"{C('bad')}⚠ PMKID HARVEST LIKELY" if hot else f"{C('warn')}association activity"
+    print(f"  {head}{RESET}: {pmkids} PMKID M1 frame(s), {D.get('assoc',0)} assoc/auth in {el}s\n")
+    for h in harvesters[:6]:
+        ven = "SPOOFED" if is_randomized_mac(h["src"]) else (oui_vendor(h["src"]) or "?")
+        suspicious = h["aps"] >= 3 or h.get("pmkids", 0) > 0
+        mark = C("bad") if suspicious else C("dim")
+        print(f"    {C('hi')}{h['src']}{RESET} {C('dim')}[{ven}]{RESET} "
+              f"{mark}━▶ {h['aps']} AP(s){RESET} "
+              f"{C('dim')}· {h['assoc']} assoc/auth · {h.get('pmkids',0)} PMKID{RESET}"
+              f"{'' if suspicious else C('dim') + '  (likely normal roaming)' + RESET}")
+        if suspicious:                        # only log genuine harvesters to the threat feed
+            _log_attack(state, "pmkid", src=h["src"], src_vendor=ven,
+                        target=f"{h['aps']} AP(s)",
+                        detail=f"{h['assoc']} assoc/auth, {h.get('pmkids',0)} PMKID M1 in {el}s")
+    if hot:
+        print(f"\n  {C('bad')}A station soliciting PMKIDs from several APs is the clientless")
+        print(f"  PMKID attack — it only needs ONE frame, no handshake, no clients.{RESET}")
+    _wifi_footer("HIGH" if hot else "MED",
+                 "PMKID needs WPA2-PSK; WPA3-SAE / PMF defeats it, and a long random passphrase beats any offline crack.",
+                 "PMKID")
+
+
 # ---------------------------------------------------------------------------
 # SCHEDULED SCANS — nightly audit via cron (--scan mode)
 # ---------------------------------------------------------------------------
@@ -5715,6 +5789,10 @@ FUNC_HELP = {
           "aircrack-ng against a bundled common-password list, offline.", "aircrack-ng + your .cap", "prove/fix a weak wifi password"),
     "i": ("Device dossier", "Profiles one host — vendor from MAC, open common ports, and what they mean.",
           "OUI lookup + stdlib TCP connect scan.", "LAN access", "understand a device on your network"),
+    "pk": ("PMKID-harvest detector",
+           "Catches a clientless PMKID attack in progress (hcxdumptool / LANCUT do_pmkid) — one that needs no deauth and no connected clients. Flags a station associating/authenticating to several APs to solicit the PMKID, and EAPOL M1 frames carrying one.",
+           "monitor-mode tshark capture of association/reassoc/auth requests + EAPOL (with wlan.rsn.pmkid) + beacons; attributes per source station; radio-sanity via beacons.", "root + WiFi card",
+           "the one LANCUT WiFi attack with no live detector before — now caught on air, not just audited offline"),
     "k": ("Karma / MANA detector", "Catches an AP that answers probe requests for many different network names — an auto-luring evil twin.",
           "monitor-mode probe-response capture grouped by BSSID.", "root + WiFi card", "avoid an auto-impersonating rogue"),
     "a": ("Handshake-harvest watch", "Detects someone capturing your WPA 4-way handshake (EAPOL bursts, often right after deauths) to crack offline.",
@@ -7145,6 +7223,188 @@ class _EapolWatchScreen(Screen):
             cv.text(29, y, f"{label}" + (f" [{ven}]" if ven else ""), P["txt"]); y += 1
 
 
+class _PmkidWatchScreen(Screen):
+    """Live PMKID-harvest detector on the engine. Streams association/reassoc/auth
+    requests + EAPOL (with any PMKID) + beacons, attributes per source station,
+    and flags a clientless PMKID sweep — one station soliciting PMKIDs from
+    several APs. Time-boxed; `+` extends, `q` stops early."""
+    name = "PMKID WATCH"
+    help_lines = ("clientless PMKID grab needs NO deauth — just association",
+                  "one station hitting many APs = PMKID sweep (hcxdumptool)",
+                  "+   add another window",
+                  "q   stop early & show verdict")
+    allow_pause = False
+
+    def __init__(self, state, mon, iface, secs, **kw):
+        super().__init__(state, **kw)
+        self.mon, self.iface = mon, iface
+        self.secs = max(5, int(secs))
+        self._lock = threading.Lock()
+        self._stopcap = threading.Event()
+        self._hop = threading.Event()
+        self._proc = None
+        self._started = time.monotonic()
+        self._stations = {}        # sa -> dict(assoc, aps:set, pmkids)
+        self._assoc = 0
+        self._pmkids = 0
+        self._beacons = 0
+        self._err = ""
+        self._notified = False
+        self._cap = threading.Thread(target=self._capture, daemon=True)
+
+    def on_start(self):
+        self._cap.start()
+
+    def on_stop(self):
+        self._stopcap.set(); self._hop.set()
+        p = self._proc
+        if p and p.poll() is None:
+            p.terminate()
+            try:
+                p.wait(timeout=3)
+            except Exception:
+                try:
+                    p.kill()
+                except Exception:
+                    pass
+        _stop_monitor(self.iface)
+
+    def _hot(self):
+        if self._pmkids > 0:
+            return True
+        return any(len(s["aps"]) >= 3 for s in self._stations.values())
+
+    def _capture(self):
+        import select as _sel
+        mon = self.mon
+
+        def hopper():
+            i = 0
+            while not self._hop.is_set():
+                run(["iw", "dev", mon, "set", "channel",
+                     str(CHANNELS_24[i % len(CHANNELS_24)])], timeout=3)
+                i += 1; self._hop.wait(0.5)
+        threading.Thread(target=hopper, daemon=True).start()
+        try:
+            proc = subprocess.Popen(
+                ["tshark", "-n", "-l", "-i", mon,
+                 "-Y", "wlan.fc.type_subtype==0x00 || wlan.fc.type_subtype==0x02 || "
+                       "wlan.fc.type_subtype==0x0b || eapol || wlan.fc.type_subtype==0x08",
+                 "-T", "fields", "-e", "wlan.fc.type_subtype", "-e", "wlan.sa",
+                 "-e", "wlan.bssid", "-e", "eapol.type", "-e", "wlan.rsn.pmkid"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+        except Exception as e:
+            with self._lock:
+                self._err = f"tshark failed to start: {e}"
+            return
+        self._proc = proc
+        buf = b""
+        while not self._stopcap.is_set():
+            readable, _, _ = _sel.select([proc.stdout], [], [], 1)
+            if readable:
+                chunk = os.read(proc.stdout.fileno(), 65536)
+                buf += chunk
+                lines = buf.split(b"\n"); buf = lines.pop()
+                fire = 0
+                for rl in lines:
+                    parts = (rl.decode("utf-8", "replace").rstrip("\n").split("\t")
+                             + ["", "", "", "", ""])[:5]
+                    sub, sa, bssid, etype, pmkid = (p.strip() for p in parts)
+                    h = sub.lower().replace("0x", "").lstrip("0") or "0"
+                    with self._lock:
+                        if h == "8":                      # beacon → radio sanity
+                            self._beacons += 1
+                            continue
+                        if h in ("0", "2", "b"):          # assoc-req / reassoc / auth
+                            self._assoc += 1
+                            st = self._stations.setdefault(
+                                sa or "(unknown)", dict(assoc=0, aps=set(), pmkids=0))
+                            st["assoc"] += 1
+                            if bssid:
+                                st["aps"].add(bssid)
+                        if pmkid or (etype and pmkid):    # M1 carrying a PMKID
+                            self._pmkids += 1
+                            st = self._stations.setdefault(
+                                sa or "(unknown)", dict(assoc=0, aps=set(), pmkids=0))
+                            st["pmkids"] += 1
+                        if self._hot() and not self._notified:
+                            self._notified = True; fire = 1
+                if fire:
+                    notify(self.state, "⚠ AEGIS: PMKID harvest",
+                           "a station is soliciting PMKIDs from multiple APs", urgent=True)
+            if proc.poll() is not None:
+                err = (proc.stderr.read() if proc.stderr else b"").decode("utf-8", "replace").strip()
+                with self._lock:
+                    self._err = err or f"tshark exited {proc.returncode}"
+                break
+
+    def _next_key(self):
+        if (time.monotonic() - self._started) >= self.secs:
+            return 'q'
+        return super()._next_key()
+
+    def on_key(self, k):
+        if k in ('+', '='):
+            self.secs += max(5, self.state["settings"].get("wifi_watch_secs", 25))
+            return True
+        return None
+
+    def data(self):
+        with self._lock:
+            st = sorted(self._stations.items(),
+                        key=lambda x: -(len(x[1]["aps"]) * 10 + x[1]["pmkids"] * 5 + x[1]["assoc"]))
+            out = [dict(src=s, assoc=v["assoc"], aps=len(v["aps"]), pmkids=v["pmkids"])
+                   for s, v in st if (v["assoc"] or v["pmkids"])]
+            return dict(assoc=self._assoc, pmkids=self._pmkids, beacons=self._beacons,
+                        harvesters=out, err=self._err, hot=self._hot(),
+                        elapsed=max(0.001, time.monotonic() - self._started))
+
+    def draw(self, cv, P, D):
+        hot = bool(D and D["hot"])
+        accent = P["bad"] if hot else P["acc"]
+        cv.gtext(2, 0, "▚▚ PMKID WATCH", accent, P["bad"])
+        cv.text(19, 0, f"{self.mon} · hopping 1–11 · + extend · ? help · q stop", P["dim"])
+        el = D["elapsed"] if D else 0.0
+        left = max(0, self.secs - int(el))
+        assoc = D["assoc"] if D else 0
+        pm = D["pmkids"] if D else 0
+        bea = D["beacons"] if D else 0
+        span = max(1, self.secs)
+        barw = min(cv.w - 22, 48)
+        cv.text(2, 2, f"⏳ {left:>3}s left", P["txt"])
+        for i in range(barw):
+            on = i < int(barw * min(span, int(el)) / span)
+            cv.cell(16 + i, 2, '━' if on else '·', accent if on else P["dim"], P["bt"])
+        led = P["ok"] if bea > 0 else P["warn"]
+        cv.text(2, 3, "◉", led)
+        cv.text(4, 3, (f"radio OK · {bea} beacons heard" if bea > 0
+                       else "radio: no beacons yet — capture unproven"), led)
+        cv.text(2, 4, "assoc/auth ", P["dim"]); cv.text(13, 4, f"{assoc}", P["warn"])
+        cv.text(22, 4, "PMKID M1 ", P["dim"]); cv.text(31, 4, f"{pm}", P["bad"])
+        if hot:
+            cv.text(40, 4, "⚠ PMKID HARVEST LIKELY", P["bad"])
+        if D and D["err"]:
+            cv.panel(2, 6, cv.w - 4, 4, P["pan"], P["bad"], "CAPTURE ERROR")
+            cv.text(4, 8, D["err"][:cv.w - 8], P["warn"])
+            cv.text(4, 9, "no verdict is possible until capture succeeds.", P["dim"])
+            return
+        cv.panel(2, 6, cv.w - 4, cv.h - 9, P["pan"], accent,
+                 "STATIONS SOLICITING PMKIDs · worst first (most APs)")
+        y = 8
+        if not D or not D["harvesters"]:
+            msg = ("listening — no association sweeps yet." if bea > 0
+                   else "listening — no frames yet (check monitor mode, range, channel).")
+            cv.text(4, y, msg, P["dim"]); return
+        for h in D["harvesters"]:
+            if y >= cv.h - 4:
+                break
+            ven = "SPOOFED" if is_randomized_mac(h["src"]) else (oui_vendor(h["src"]) or "")
+            cv.text(4, y, f"{h['aps']:>3} AP", P["bad"])
+            cv.text(11, y, f"{h['assoc']:>4} assoc", P["warn"])
+            cv.text(23, y, f"{h['pmkids']:>3} pmkid", P["bad"] if h["pmkids"] else P["dim"])
+            cv.text(35, y, f"{h['src']}" + (f" [{ven}]" if ven else ""), P["txt"]); y += 1
+
+
 class _BeaconMonitorScreen(Screen):
     """Live C2-heartbeat detector on the engine. A background sampler polls
     outbound connections every few seconds and accumulates, per process↔host,
@@ -8285,6 +8545,7 @@ MENU = [
     ("x", "Who's attacking me", "live deauth detector + attacker ID ★", do_deauth_watch, True),
     ("r", "Rogue-AP / evil-twin", "spot a cloned network (sudo)", do_rogue_ap, True),
     ("p", "WPS-exposure scan", "is WPS open on your AP (sudo)", do_wps_exposure, True),
+    ("pk", "PMKID-harvest detector", "clientless PMKID grab in progress (sudo) ★", do_pmkid_watch, True),
     ("w", "Own-AP crackability", "would LANCUT beat your wifi (sudo)", do_wifi_selfaudit, True),
     ("l", "Probe-request leak", "are you broadcasting past networks (sudo)", do_probe_leak, True),
     ("z", "Beacon-flood detector", "fake-AP swarm nearby (sudo)", do_beacon_flood, True),
