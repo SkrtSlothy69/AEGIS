@@ -2974,6 +2974,22 @@ class _ChannelHopper:
             i += 1
 
 
+def _ask_pin_channel(iface):
+    """Ask whether to PIN this capture to one channel (a controlled test against a
+    known attack channel — no hop gaps, every frame on it is caught) or hop every
+    band (default). Validates against the card's real channels so 5 GHz (e.g. 36 or
+    149) is accepted, not just 2.4 GHz. Returns a channel int, or None to hop."""
+    sup = set(_supported_channels(iface) or CHANNELS_24)
+    ch = ask("  pin to one channel (2.4 or 5 GHz, e.g. 6 or 149) — "
+             "blank = hop all bands: ").strip()
+    if not ch:
+        return None
+    if ch.isdigit() and int(ch) in sup:
+        return int(ch)
+    print(f"  {C('bad')}channel {ch} isn't one this card exposes — hopping instead.{RESET}")
+    return None
+
+
 def _iface_channel(iface):
     rc, out, _ = run(["iw", "dev", iface, "info"], timeout=5)
     match = re.search(r"\bchannel\s+(\d+)", out) if rc == 0 else None
@@ -3323,15 +3339,10 @@ def do_deauth_watch(state):
         print("non-interactive: watch not run."); return
     iface = _pick_wifi(state, wifis)
     secs = state["settings"].get("wifi_watch_secs", 25)
-    print(f"\n  {C('warn')}IMPORTANT: a deauth only hits ONE channel. For a short ESP8266")
-    print(f"  burst, enter the exact 2.4 GHz channel shown by the deauther (1–11).{RESET}")
-    ch = ask("  target AP channel — blank = hop 1-11 (can miss short bursts): ").strip()
-    pin = int(ch) if ch.isdigit() and int(ch) in CHANNELS_24 else None
-    if ch and pin is None:
-        print(f"  {C('bad')}channel must be 1–11.{RESET}")
-        ask("enter…")
-        return
-    print(f"\n  monitor on {iface}" + (f", pinned to channel {pin}" if pin else ", hopping 1-11") +
+    print(f"\n  {C('warn')}IMPORTANT: a deauth only hits ONE channel. For a short burst,")
+    print(f"  pin the exact channel the deauther is on (2.4 or 5 GHz) to avoid hop gaps.{RESET}")
+    pin = _ask_pin_channel(iface)
+    print(f"\n  monitor on {iface}" + (f", pinned to channel {pin}" if pin else ", hopping all bands") +
           f", live for {secs}s  ({C('dim')}+ extends · q stops early{RESET})…")
     print(f"  {C('dim')}(this is exactly what LANCUT's deauth attack transmits){RESET}")
     ok, mon = _start_monitor(iface)
@@ -3502,13 +3513,8 @@ def do_threat_monitor(state):
         print("non-interactive: monitor not run."); return
     iface = _pick_wifi(state, wifis)
     print(f"\n  {C('warn')}For dependable ESP8266 detection, enter the exact target AP channel.{RESET}")
-    raw_channel = ask("  target AP channel (1–11) — blank = best-effort hopping: ").strip()
-    if raw_channel and (not raw_channel.isdigit() or int(raw_channel) not in CHANNELS_24):
-        print(f"  {C('bad')}channel must be 1–11.{RESET}")
-        ask("enter…")
-        return
-    pin = int(raw_channel) if raw_channel else None
-    mode = f"pinned to channel {pin}" if pin else "hopping channels 1–11"
+    pin = _ask_pin_channel(iface)
+    mode = f"pinned to channel {pin}" if pin else "hopping all bands"
     print(f"\n  continuously watching {iface}, {mode}. {C('dim')}Ctrl-C stops.{RESET}")
     if pin:
         print(f"  {C('ok')}Pinned mode has no channel-hop gaps; every frame the radio receives is counted.{RESET}")
@@ -3937,10 +3943,11 @@ def do_beacon_flood(state):
     print(f"\n  live monitor + scan {iface} for {secs}s  (+ extends · q stops early),")
     print("  counting unique APs as they appear. A sudden swarm of dozens of new")
     print("  SSIDs is a beacon-flood (noise, often to mask another attack).\n")
+    pin = _ask_pin_channel(iface)
     ok, mon = _start_monitor(iface)
     if not ok:
         print(f"  {C('bad')}monitor mode failed.{RESET}"); ask("enter…"); return
-    scr = _BeaconFloodScreen(state, mon, iface, secs)
+    scr = _BeaconFloodScreen(state, mon, iface, pin, secs)
     scr.run()                                 # flicker-free live airspace count on the engine
     _beacon_flood_summary(state, scr.data(), secs)
     ask(f"\n{C('dim')}enter…{RESET}")
@@ -5256,10 +5263,11 @@ def do_karma(state):
     secs = int(state["settings"].get("wifi_watch_secs", 25))
     print(f"\n  monitor on {iface}, live for {secs}s  (+ extends · q stops early). A karma/MANA")
     print("  rogue answers probe requests for MANY names from ONE radio — to lure any device.\n")
+    pin = _ask_pin_channel(iface)
     ok, mon = _start_monitor(iface)
     if not ok:
         print(f"  {C('bad')}monitor mode failed.{RESET}"); ask("enter…"); return
-    scr = _KarmaScreen(state, mon, iface, secs)
+    scr = _KarmaScreen(state, mon, iface, pin, secs)
     scr.run()                                 # flicker-free live probe-response capture
     _karma_summary(state, scr.data())
     ask(f"\n{C('dim')}enter…{RESET}")
@@ -5310,10 +5318,11 @@ def do_eapol_watch(state):
     print("  Watches for EAPOL (4-way handshake) frames. A burst — especially right")
     print("  after deauths — means someone is forcing reconnects to capture a")
     print("  handshake to crack offline (LANCUT's play).\n")
+    pin = _ask_pin_channel(iface)
     ok, mon = _start_monitor(iface)
     if not ok:
         print(f"  {C('bad')}monitor mode failed.{RESET}"); ask("enter…"); return
-    scr = _EapolWatchScreen(state, mon, iface, secs)
+    scr = _EapolWatchScreen(state, mon, iface, pin, secs)
     scr.run()                                 # flicker-free live capture on the engine
     _eapol_watch_summary(state, scr.data(), secs)
     ask(f"\n{C('dim')}enter…{RESET}")
@@ -5368,10 +5377,11 @@ def do_pmkid_watch(state):
     print("  no deauth. It associates to APs to solicit the PMKID from the first key")
     print("  frame. Signature: one station associating/authenticating to several APs,")
     print("  and EAPOL M1 frames carrying a PMKID.\n")
+    pin = _ask_pin_channel(iface)
     ok, mon = _start_monitor(iface)
     if not ok:
         print(f"  {C('bad')}monitor mode failed.{RESET}"); ask("enter…"); return
-    scr = _PmkidWatchScreen(state, mon, iface, secs)
+    scr = _PmkidWatchScreen(state, mon, iface, pin, secs)
     scr.run()                                 # flicker-free live capture on the engine
     _pmkid_watch_summary(state, scr.data(), secs)
     ask(f"\n{C('dim')}enter…{RESET}")
@@ -7226,7 +7236,7 @@ class _ThreatMonitorScreen(Screen):
                         elapsed=time.monotonic() - self._started, nflows=len(self._flows))
 
     def draw(self, cv, P, D):
-        mode = f"pinned ch {self.pin}" if self.pin else "hopping 1–11"
+        mode = f"pinned ch {self.pin}" if self.pin else "hopping all bands"
         cv.gtext(2, 0, "▚▚ THREAT MONITOR", P["acc"], P["bad"])
         cv.text(22, 0, f"{self.mon} · {mode} · live · ? help · q stop", P["dim"])
         el = int(D["elapsed"]) if D else 0
@@ -7409,7 +7419,7 @@ class _DeauthWatchScreen(Screen):
                         err=self._err, elapsed=el, flood=self._flood())
 
     def draw(self, cv, P, D):
-        mode = f"pinned ch {self.pin}" if self.pin else "hopping 1–11"
+        mode = f"pinned ch {self.pin}" if self.pin else "hopping all bands"
         flood = bool(D and D["flood"])
         accent = P["bad"] if flood else P["acc"]
         cv.gtext(2, 0, "▚▚ DEAUTH DETECTOR", accent, P["bad"])
@@ -7472,9 +7482,10 @@ class _EapolWatchScreen(Screen):
                   "q   stop early & show verdict")
     allow_pause = False
 
-    def __init__(self, state, mon, iface, secs, **kw):
+    def __init__(self, state, mon, iface, pin, secs, **kw):
         super().__init__(state, **kw)
         self.mon, self.iface = mon, iface
+        self.pin = pin
         self.secs = max(5, int(secs))
         self._lock = threading.Lock()
         self._stopcap = threading.Event()
@@ -7513,8 +7524,17 @@ class _EapolWatchScreen(Screen):
         import select as _sel
         mon = self.mon
 
-        self._hopper = _ChannelHopper(mon, self._hop, lambda: self._beacons)
-        threading.Thread(target=self._hopper.run, daemon=True).start()
+        if self.pin:
+            rc, _, tune = run(["iw", "dev", mon, "set", "channel", str(self.pin)], timeout=5)
+            actual = _iface_channel(mon)
+            if rc != 0 or (actual is not None and actual != self.pin):
+                with self._lock:
+                    self._err = (f"could not tune {mon} to channel {self.pin}: "
+                                 f"{tune.strip() or ('adapter reported channel ' + str(actual or '?'))}")
+                return
+        else:
+            self._hopper = _ChannelHopper(mon, self._hop, lambda: self._beacons)
+            threading.Thread(target=self._hopper.run, daemon=True).start()
         try:
             proc = subprocess.Popen(
                 ["tshark", "-n", "-l", "-i", mon,
@@ -7589,7 +7609,7 @@ class _EapolWatchScreen(Screen):
         hot = bool(D and D["hot"])
         accent = P["bad"] if hot else P["acc"]
         cv.gtext(2, 0, "▚▚ HANDSHAKE WATCH", accent, P["bad"])
-        cv.text(23, 0, f"{self.mon} · hopping 1–11 · + extend · ? help · q stop", P["dim"])
+        cv.text(23, 0, f"{self.mon} · {'pinned ch '+str(self.pin) if self.pin else 'hopping all bands'} · + extend · ? help · q stop", P["dim"])
         el = D["elapsed"] if D else 0.0
         left = max(0, self.secs - int(el))
         eap = D["eapol"] if D else 0
@@ -7643,9 +7663,10 @@ class _PmkidWatchScreen(Screen):
                   "q   stop early & show verdict")
     allow_pause = False
 
-    def __init__(self, state, mon, iface, secs, **kw):
+    def __init__(self, state, mon, iface, pin, secs, **kw):
         super().__init__(state, **kw)
         self.mon, self.iface = mon, iface
+        self.pin = pin
         self.secs = max(5, int(secs))
         self._lock = threading.Lock()
         self._stopcap = threading.Event()
@@ -7686,8 +7707,17 @@ class _PmkidWatchScreen(Screen):
         import select as _sel
         mon = self.mon
 
-        self._hopper = _ChannelHopper(mon, self._hop, lambda: self._beacons)
-        threading.Thread(target=self._hopper.run, daemon=True).start()
+        if self.pin:
+            rc, _, tune = run(["iw", "dev", mon, "set", "channel", str(self.pin)], timeout=5)
+            actual = _iface_channel(mon)
+            if rc != 0 or (actual is not None and actual != self.pin):
+                with self._lock:
+                    self._err = (f"could not tune {mon} to channel {self.pin}: "
+                                 f"{tune.strip() or ('adapter reported channel ' + str(actual or '?'))}")
+                return
+        else:
+            self._hopper = _ChannelHopper(mon, self._hop, lambda: self._beacons)
+            threading.Thread(target=self._hopper.run, daemon=True).start()
         # The PMKID lives in an RSN PMKID KDE; the exact field name differs by
         # tshark version (wlan.rsn.pmkid never existed — it killed the capture).
         # Request every known PMKID field this build accepts; a PMKID is seen if
@@ -7778,7 +7808,7 @@ class _PmkidWatchScreen(Screen):
         hot = bool(D and D["hot"])
         accent = P["bad"] if hot else P["acc"]
         cv.gtext(2, 0, "▚▚ PMKID WATCH", accent, P["bad"])
-        cv.text(19, 0, f"{self.mon} · hopping 1–11 · + extend · ? help · q stop", P["dim"])
+        cv.text(19, 0, f"{self.mon} · {'pinned ch '+str(self.pin) if self.pin else 'hopping all bands'} · + extend · ? help · q stop", P["dim"])
         el = D["elapsed"] if D else 0.0
         left = max(0, self.secs - int(el))
         assoc = D["assoc"] if D else 0
@@ -7955,9 +7985,10 @@ class _BeaconFloodScreen(Screen):
     allow_pause = False
     _SPARK = "▁▂▃▄▅▆▇█"
 
-    def __init__(self, state, mon, iface, secs, **kw):
+    def __init__(self, state, mon, iface, pin, secs, **kw):
         super().__init__(state, **kw)
         self.mon, self.iface = mon, iface
+        self.pin = pin
         self.secs = max(8, int(secs))
         self._lock = threading.Lock()
         self._stop = threading.Event()        # capture + sampler stop
@@ -7976,8 +8007,17 @@ class _BeaconFloodScreen(Screen):
         self._sampler = threading.Thread(target=self._run_sampler, daemon=True)
 
     def on_start(self):
-        self._hopper = _ChannelHopper(self.mon, self._hop, lambda: self._beacons)
-        threading.Thread(target=self._hopper.run, daemon=True).start()
+        if self.pin:
+            rc, _, tune = run(["iw", "dev", self.mon, "set", "channel", str(self.pin)], timeout=5)
+            actual = _iface_channel(self.mon)
+            if rc != 0 or (actual is not None and actual != self.pin):
+                with self._lock:
+                    self._err = (f"could not tune {self.mon} to channel {self.pin}: "
+                                 f"{tune.strip() or ('adapter reported channel ' + str(actual or '?'))}")
+                return
+        else:
+            self._hopper = _ChannelHopper(self.mon, self._hop, lambda: self._beacons)
+            threading.Thread(target=self._hopper.run, daemon=True).start()
         self._cap.start()
         self._sampler.start()
 
@@ -8128,9 +8168,10 @@ class _KarmaScreen(Screen):
     allow_pause = False
     THRESH = 5
 
-    def __init__(self, state, mon, iface, secs, **kw):
+    def __init__(self, state, mon, iface, pin, secs, **kw):
         super().__init__(state, **kw)
         self.mon, self.iface = mon, iface
+        self.pin = pin
         self.secs = max(5, int(secs))
         self._lock = threading.Lock()
         self._stopcap = threading.Event()
@@ -8167,8 +8208,17 @@ class _KarmaScreen(Screen):
         import select as _sel
         mon = self.mon
 
-        self._hopper = _ChannelHopper(mon, self._hop, lambda: self._beacons, dwell=0.75)
-        threading.Thread(target=self._hopper.run, daemon=True).start()
+        if self.pin:
+            rc, _, tune = run(["iw", "dev", mon, "set", "channel", str(self.pin)], timeout=5)
+            actual = _iface_channel(mon)
+            if rc != 0 or (actual is not None and actual != self.pin):
+                with self._lock:
+                    self._err = (f"could not tune {mon} to channel {self.pin}: "
+                                 f"{tune.strip() or ('adapter reported channel ' + str(actual or '?'))}")
+                return
+        else:
+            self._hopper = _ChannelHopper(mon, self._hop, lambda: self._beacons, dwell=0.75)
+            threading.Thread(target=self._hopper.run, daemon=True).start()
         try:
             proc = subprocess.Popen(
                 ["tshark", "-n", "-l", "-i", mon,
