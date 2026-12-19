@@ -4529,6 +4529,38 @@ def _coverage_report(state, window=180):
                 window=window)
 
 
+_GAP_FIX = {
+    "deauth": ("deauth watch", "m / threat monitor"),
+    "beacon": ("beacon monitor", "bc / beacon-flood"),
+    "pmkid": ("PMKID watch", "pk"),
+    "eapol": ("handshake watch", "eapol watch"),
+    "karma": ("karma watch", "karma"),
+    "rogue": ("rogue-AP / evil-twin watch", "OMNIVIEW"),
+}
+
+
+def _coverage_gaps(rows):
+    """From MISSED rows, suggest the detector (+ channel) that would have caught
+    it, deduped by (detector, channel). Honest — only names real AEGIS screens."""
+    seen, out = set(), []
+    for row in (rows or []):
+        if row.get("status") != "missed":
+            continue
+        for k in _coverage_expected(row.get("action")):
+            fix = _GAP_FIX.get(k)
+            if not fix:
+                continue
+            ch = row.get("channel") or ""
+            key = (fix[0], ch)
+            if key in seen:
+                continue
+            seen.add(key)
+            where = f" pinned to ch {ch}" if ch else ""
+            out.append(f"run {fix[0]}{where}  ({fix[1]})")
+            break
+    return out
+
+
 def do_coverage_check(state):
     """Detection-coverage / range check: did AEGIS's on-air detectors catch what
     your OWN LANCUT tool reported transmitting? Reads the shared activity bus as
@@ -4559,6 +4591,12 @@ def do_coverage_check(state):
         tgt = f" {row['bssid']}" if row["bssid"] else ""
         ch = f" ch{row['channel']}" if row["channel"] else ""
         print(f"  {col}{lab}{RESET} {row['ts']}  {row['action']}{tgt}{ch}")
+    gaps = _coverage_gaps(r["rows"])
+    if gaps:
+        print(f"\n  {C('hi')}CLOSE THE GAPS{RESET} "
+              f"{C('dim')}(what would have caught the misses){RESET}")
+        for g in gaps[:8]:
+            print(f"   {C('warn')}→{RESET} {g}")
     print(f"\n  {C('warn')}A MISS only means no AEGIS detector was listening on that")
     print(f"  channel/time — not that detection is broken. Run OMNIVIEW or the")
     print(f"  relevant watch pinned to the attack channel for a true test.{RESET}")
