@@ -2975,6 +2975,20 @@ class _ChannelHopper:
             i += 1
 
 
+def _chan_band(ch):
+    """Rough band label from an airodump channel: '2.4' / '5' / '?'. (No 6 GHz —
+    none of this host's radios are 6E, so a 6 GHz guess would be dishonest.)"""
+    try:
+        c = int(str(ch).strip())
+    except (ValueError, TypeError):
+        return "?"
+    if 1 <= c <= 14:
+        return "2.4"
+    if 36 <= c <= 177:
+        return "5"
+    return "?"
+
+
 def _ask_pin_channel(iface):
     """Ask whether to PIN this capture to one channel (a controlled test against a
     known attack channel — no hop gaps, every frame on it is caught) or hop every
@@ -8928,8 +8942,11 @@ class _OmniviewScreen(Screen):
                         os.remove(f)
                     except Exception:
                         pass
+                _omni_sup = _supported_channels(self.mon) or []
+                _omni_band = "abg" if any(c >= 36 for c in _omni_sup) else "bg"
                 self.procs.append(subprocess.Popen(
-                    ["airodump-ng", "--write-interval", "1", "-w", self.prefix,
+                    ["airodump-ng", "--band", _omni_band,
+                     "--write-interval", "1", "-w", self.prefix,
                      "--output-format", "csv", self.mon],
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
                 threading.Thread(target=self._deauth_reader, daemon=True).start()
@@ -9069,6 +9086,7 @@ class _OmniviewScreen(Screen):
                    else "WEP" if "WEP" in a["privacy"] else "OPN" if "OPN" in a["privacy"]
                    else (a["privacy"][:4] or "?"))
             aprows.append(dict(power=a["power"], sec=sec, ess=ess,
+                               band=_chan_band(a.get("channel")),
                                ip=mac2ip.get(a["bssid"].lower(), ""),
                                mine=bool(self.known) and a["essid"].lower() in self.known))
         crows = []
@@ -9140,15 +9158,16 @@ class _OmniviewScreen(Screen):
                 cv.text(2, y, title, color); y += 1
 
         if D["aps"]:
-            section("AIRSPACE — access points  (IP = on your LAN)", P["acc"])
+            section("AIRSPACE — access points  (GHz · IP = on your LAN)", P["acc"])
             for a in D["aps"]:
                 if y >= cv.h - 2:
                     break
                 cv.text(4, y, f"{a['power']:>4}", self._pcol(P, a["power"]))
-                cv.text(9, y, f"{a['sec']:<4} {a['ess']:<16}", P["txt"])
-                cv.text(31, y, a["ip"] or "off-LAN/enc", P["ok"] if a["ip"] else P["dim"])
+                cv.text(9, y, f"{a.get('band','?'):>3}", P["dim"])
+                cv.text(13, y, f"{a['sec']:<4} {a['ess']:<15}", P["txt"])
+                cv.text(35, y, a["ip"] or "off-LAN/enc", P["ok"] if a["ip"] else P["dim"])
                 if a["mine"]:
-                    cv.text(49, y, "◄ yours", P["ok"])
+                    cv.text(53, y, "◄ yours", P["ok"])
                 y += 1
         if D["ble"] and y < cv.h - 3:
             section("BLUETOOTH — nearby  (BLE has no IP)", P["acc"])
