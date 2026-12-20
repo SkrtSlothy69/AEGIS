@@ -5987,68 +5987,39 @@ def do_omniview(state):
 # settings / help / companion
 # ---------------------------------------------------------------------------
 def do_settings(state):
+    """Canvas settings editor. Toggles/cycles apply live on the canvas; the four
+    text-entry rows drop to a cooked-mode prompt, then re-enter the canvas at the
+    same row. Everything is saved on exit."""
+    if not _TTY:
+        return
     s = state["settings"]
+    sel = 0
     while True:
-        clear(); banner()
-        _bar("SETTINGS", "")
-        print(f"\n  {C('cy')}[t]{RESET} theme ({len(THEME_ORDER)})     {C('dim')}{s['theme']}{RESET}")
-        print(f"  {C('cy')}[y]{RESET} layout           {C('dim')}{s.get('layout','classic')}  ({'/'.join(LAYOUT_ORDER)}){RESET}")
-        print(f"  {C('cy')}[w]{RESET} workdir          {C('dim')}{s['workdir']}{RESET}")
-        print(f"  {C('cy')}[p]{RESET} BLE passes       {C('dim')}{s['ble_passes']}{RESET}")
-        print(f"  {C('cy')}[s]{RESET} BLE scan secs    {C('dim')}{s['ble_scan_secs']}{RESET}")
-        mo = f"{C('ok')}ON{RESET}" if s.get("max_opsec") else f"{C('dim')}off{RESET}"
-        iw = f"{C('warn')}yes{RESET}" if s.get("lockdown_include_wired") else f"{C('dim')}no{RESET}"
-        av = f"{C('ok')}on{RESET}" if s.get("animate", True) else f"{C('dim')}off{RESET}"
-        ac = f"{C('ok')}on{RESET}" if s.get("show_activity", True) else f"{C('dim')}off{RESET}"
-        print(f"  {C('cy')}[o]{RESET} max-OPSEC mode   {mo}  {C('dim')}(leave-no-trace: BT back off after sweeps){RESET}")
-        print(f"  {C('cy')}[i]{RESET} lockdown wired   {iw}  {C('dim')}(also randomize wired uplink MAC){RESET}")
-        nt = f"{C('ok')}on{RESET}" if s.get("notify", True) else f"{C('dim')}off{RESET}"
-        print(f"  {C('cy')}[a]{RESET} boot animation   {av}     {C('cy')}[v]{RESET} activity dots  {ac}")
-        print(f"  {C('cy')}[N]{RESET} desktop alerts   {nt}  {C('dim')}(notify-send on a detected attack){RESET}")
-        ks = ", ".join(s.get("known_ssids", [])) or "(none)"
-        print(f"  {C('cy')}[k]{RESET} my networks      {C('dim')}{ks}{RESET}")
-        print(f"  {C('cy')}[0]{RESET} back")
-        ch = ask("\n> ").strip().lower()
-        global CUR_THEME
-        if ch == "t":
-            i = (THEME_ORDER.index(s["theme"]) + 1) % len(THEME_ORDER) if s["theme"] in THEME_ORDER else 0
-            s["theme"] = THEME_ORDER[i]
-            CUR_THEME = s["theme"]
-        elif ch == "y":
-            cur = s.get("layout", "classic")
-            i = (LAYOUT_ORDER.index(cur) + 1) % len(LAYOUT_ORDER) if cur in LAYOUT_ORDER else 0
-            s["layout"] = LAYOUT_ORDER[i]
-        elif ch == "a":
-            s["animate"] = not s.get("animate", True)
-        elif ch == "v":
-            s["show_activity"] = not s.get("show_activity", True)
-        elif ch == "n":
-            s["notify"] = not s.get("notify", True)
-        elif ch == "w":
-            v = ask("workdir path: ").strip()
+        scr = _SettingsScreen(state, start_sel=sel)
+        scr.run()
+        sel, pending = scr.sel, scr.pending
+        if not pending:
+            break
+        clear(); banner(); _bar("SETTINGS", "")
+        if pending == "workdir":
+            v = ask("\n  workdir path: ").strip()
             if v:
                 s["workdir"] = os.path.expanduser(v)
-        elif ch == "p":
-            v = ask("passes (2-6): ").strip()
+        elif pending == "passes":
+            v = ask("\n  BLE passes (2-6): ").strip()
             if v.isdigit():
                 s["ble_passes"] = max(2, min(6, int(v)))
-        elif ch == "s":
-            v = ask("seconds (4-20): ").strip()
+        elif pending == "secs":
+            v = ask("\n  BLE scan seconds (4-20): ").strip()
             if v.isdigit():
                 s["ble_scan_secs"] = max(4, min(20, int(v)))
-        elif ch == "o":
-            s["max_opsec"] = not s.get("max_opsec", False)
-        elif ch == "i":
-            s["lockdown_include_wired"] = not s.get("lockdown_include_wired", False)
-        elif ch == "k":
+        elif pending == "ssids":
             print(f"\n  current: {', '.join(s.get('known_ssids', [])) or '(none)'}")
-            print("  enter your network names (comma-separated), or blank to keep:")
-            v = ask("  SSIDs: ").strip()
+            v = ask("  your network names (comma-separated), blank keeps: ").strip()
             if v:
                 s["known_ssids"] = [x.strip() for x in v.split(",") if x.strip()]
-        elif ch in ("0", ""):
-            break
         save_settings(s)
+    save_settings(s)
 
 
 def do_help(state):
@@ -7195,6 +7166,107 @@ class Screen:
 # ---------------------------------------------------------------------------
 # Screen subclasses (defined after Screen; opened by their do_* wrappers)
 # ---------------------------------------------------------------------------
+class _SettingsScreen(Screen):
+    """Canvas settings editor — arrow/letter navigable with live toggles, matching
+    the rest of the panel. Text-entry rows (workdir, counts, SSIDs) can't be typed
+    inside the raw-mode diff loop, so they exit carrying a `pending` tag and
+    do_settings prompts for them in cooked mode, then re-enters here."""
+    name = "SETTINGS"
+    allow_pause = False
+
+    def __init__(self, state, start_sel=0, **kw):
+        super().__init__(state, **kw)
+        self.s = (state or {}).get("settings") or {}
+        self.sel = start_sel
+        self.pending = None
+
+    def _rows(self):
+        s = self.s
+        oo = lambda v: "on" if v else "off"
+        return [
+            ("t", "theme", "cycle", s.get("theme", "")),
+            ("y", "layout", "cycle", s.get("layout", "classic")),
+            ("a", "boot animation", "toggle", oo(s.get("animate", True))),
+            ("v", "activity dots", "toggle", oo(s.get("show_activity", True))),
+            ("n", "desktop alerts", "toggle", oo(s.get("notify", True))),
+            ("o", "max-OPSEC mode", "toggle", oo(s.get("max_opsec", False))),
+            ("i", "lockdown wired", "toggle", oo(s.get("lockdown_include_wired", False))),
+            ("w", "workdir", "text", s.get("workdir", "")),
+            ("p", "BLE passes", "text", str(s.get("ble_passes", ""))),
+            ("s", "BLE scan secs", "text", str(s.get("ble_scan_secs", ""))),
+            ("k", "my networks", "text",
+             ", ".join(s.get("known_ssids", [])) or "(none)"),
+        ]
+
+    def draw(self, cv, P, D):
+        cv.gtext(2, 0, "\u259a\u259a SETTINGS", P["acc"], P["ok"])
+        cv.text(14, 0, "\u2191\u2193 move \u00b7 enter change \u00b7 q save & back",
+                P["dim"])
+        rows = self._rows()
+        if rows:
+            self.sel %= len(rows)
+        for i, (key, label, kind, val) in enumerate(rows):
+            y = 3 + i
+            mark = "\u25b8" if i == self.sel else " "
+            kc = P["hi"] if i == self.sel else P["dim"]
+            cv.text(2, y, f"{mark} [{key}] {label:<16}", kc)
+            vc = P["ok"] if (kind == "toggle" and val == "on") else P["txt"]
+            cv.text(27, y, str(val)[:42], vc)
+        cv.text(2, 3 + len(rows) + 1, "changes save on exit", P["dim"])
+
+    def _activate(self, idx):
+        rows = self._rows()
+        if not (0 <= idx < len(rows)):
+            return None
+        key = rows[idx][0]
+        s = self.s
+        global CUR_THEME
+        if key == "t":
+            i = ((THEME_ORDER.index(s["theme"]) + 1) % len(THEME_ORDER)
+                 if s.get("theme") in THEME_ORDER else 0)
+            s["theme"] = THEME_ORDER[i]; CUR_THEME = s["theme"]
+        elif key == "y":
+            cur = s.get("layout", "classic")
+            i = ((LAYOUT_ORDER.index(cur) + 1) % len(LAYOUT_ORDER)
+                 if cur in LAYOUT_ORDER else 0)
+            s["layout"] = LAYOUT_ORDER[i]
+        elif key == "a":
+            s["animate"] = not s.get("animate", True)
+        elif key == "v":
+            s["show_activity"] = not s.get("show_activity", True)
+        elif key == "n":
+            s["notify"] = not s.get("notify", True)
+        elif key == "o":
+            s["max_opsec"] = not s.get("max_opsec", False)
+        elif key == "i":
+            s["lockdown_include_wired"] = not s.get("lockdown_include_wired", False)
+        elif key in ("w", "p", "s", "k"):
+            self.pending = {"w": "workdir", "p": "passes",
+                            "s": "secs", "k": "ssids"}[key]
+            return 'quit'
+        self._full = True
+        return None
+
+    def on_key(self, k):
+        rows = self._rows()
+        if not rows:
+            return 'quit'
+        if k in ("UP", "BTAB"):
+            self.sel = (self.sel - 1) % len(rows); self._full = True; return None
+        if k in ("DOWN", "TAB"):
+            self.sel = (self.sel + 1) % len(rows); self._full = True; return None
+        if k in ("ENTER", "SPACE"):
+            return self._activate(self.sel)
+        if k == "0":
+            return 'quit'
+        lk = (k or "").lower()
+        for i, row in enumerate(rows):
+            if lk == row[0]:
+                self.sel = i; self._full = True
+                return self._activate(i)
+        return None
+
+
 class _DashboardScreen(Screen):
     """Flicker-free live posture dashboard on the shared engine."""
     name = "LIVE DASHBOARD"
