@@ -179,6 +179,7 @@ ACTIVITY = {
     "0": "probe",                                                   # omniview (monitor rx + BLE scan emits)
     "cn": "silent", "al": "silent", "bc": "silent", "dl": "silent", "vz": "silent",  # read-only / canvas
     "kc": "silent", "ti": "silent", "tc": "silent", "bl": "probe",  # correlation / intel / threat center / baseline
+    "cv": "change",  # plants decoy files on disk (first run) / removes them (x)
     "rc": "silent",  # detection-coverage / range check (read-only)
     "3": "probe", "4": "probe", "i": "probe",                      # BLE / ARP / port scan
     "5": "change", "6": "change", "7": "change", "d": "change",
@@ -2263,7 +2264,7 @@ def do_lockdown(state):
     include_wired = state["settings"].get("lockdown_include_wired", False)
     print(f"  {C('hi')}PLAN{RESET} {C('dim')}(each step still asks before it acts):{RESET}")
     _print_plan(_lockdown_plan(caps, go_dark=False, include_wired=include_wired))
-    pre = ask(f"\n  [enter]=begin step-by-step · [d]=dry-run (show only) · [c]=cancel: ").strip().lower()
+    pre = ask("\n  [enter]=begin step-by-step · [d]=dry-run (show only) · [c]=cancel: ").strip().lower()
     if pre == "d":
         print(f"\n  {C('dim')}dry-run only — nothing was changed.{RESET}"); ask("enter…"); return
     if pre == "c":
@@ -4384,7 +4385,7 @@ _AIR_KINDS = {"deauth", "disassoc", "eapol", "karma", "beacon", "beacon_flood",
               "probe", "rogue_ap", "evil_twin", "pmkid"}
 _LAN_KINDS = {"arp", "dhcp"}
 # host-side / physical threats now also feed the unified log + attacker intel
-_HOST_KINDS = {"ssh_bruteforce", "c2", "exfil", "usb_insert", "ble_stalker"}
+_HOST_KINDS = {"ssh_bruteforce", "c2", "exfil", "usb_insert", "ble_stalker", "canary_tripped"}
 
 KILLCHAINS = [
     dict(id="handshake_capture", name="Handshake capture-to-crack",
@@ -4612,7 +4613,7 @@ def do_coverage_check(state):
         for g in gaps[:8]:
             print(f"   {C('warn')}→{RESET} {g}")
     print(f"\n  {C('warn')}A MISS only means no AEGIS detector was listening on that")
-    print(f"  channel/time — not that detection is broken. Run OMNIVIEW or the")
+    print("  channel/time — not that detection is broken. Run OMNIVIEW or the")
     print(f"  relevant watch pinned to the attack channel for a true test.{RESET}")
     if _TTY:
         ask("enter…")
@@ -4858,11 +4859,12 @@ _ATK_COUNTER = {
     "exfil":  "kill the process and block the destination; investigate what data it was sending; check persistence with [bl].",
     "usb_insert": "if you didn't plug it in, remove it — treat as BadUSB / evil-maid; lock the screen when away and consider USBGuard.",
     "ble_stalker": "a tracker is following you across days — locate and remove it; it is physical surveillance, not a network attack.",
+    "canary_tripped": "something read/wrote/deleted a decoy file — hunt for the process or intruder now with [cn]/[bc]/[v], then re-plant the canary.",
 }
 
 # worst-technique priority (most severe first) for the per-attacker counter pick
-_COUNTER_PRIORITY = ("c2", "exfil", "eapol", "pmkid", "ssh_bruteforce", "karma",
-                     "dhcp", "arp", "usb_insert", "ble_stalker", "deauth")
+_COUNTER_PRIORITY = ("c2", "exfil", "canary_tripped", "eapol", "pmkid", "ssh_bruteforce",
+                     "karma", "dhcp", "arp", "usb_insert", "ble_stalker", "deauth")
 
 
 def _fingerprint_technique(p):
@@ -4886,6 +4888,8 @@ def _fingerprint_technique(p):
         return "physical / evil-maid access (unknown USB device inserted — possible BadUSB)"
     if "ble_stalker" in k:
         return "physical surveillance (a BLE tracker following you across days)"
+    if "canary_tripped" in k:
+        return "file-level intrusion (something read/wrote a decoy file — local malware or physical access)"
     if "karma" in k:
         return "rogue-AP auto-responder (MANA / hostapd-mana / airbase-ng)"
     if "eapol" in k:
@@ -4908,7 +4912,7 @@ def _attacker_threat(p):
     score += 15 * max(0, len(p.get("days", set())) - 1)  # came back on N days = targeted
     if p.get("hit_you"):
         score += 25
-    sev = {"c2": 20, "exfil": 20, "eapol": 15, "pmkid": 15, "karma": 15,
+    sev = {"c2": 20, "exfil": 20, "canary_tripped": 18, "eapol": 15, "pmkid": 15, "karma": 15,
            "ssh_bruteforce": 13, "dhcp": 12, "arp": 10, "usb_insert": 10,
            "deauth": 8, "ble_stalker": 8}
     score += max((sev.get(kk, 0) for kk in k), default=0)
@@ -5088,7 +5092,7 @@ _KIND_CAT = {
     "pmkid": "RF", "beacon": "RF",
     "arp": "LAN", "dhcp": "LAN",
     "c2": "HOST", "exfil": "HOST", "ssh_bruteforce": "HOST",
-    "usb_insert": "PHYS", "ble_stalker": "PHYS",
+    "usb_insert": "PHYS", "ble_stalker": "PHYS", "canary_tripped": "PHYS",
 }
 _KIND_LABEL = {
     "deauth": "deauth flood", "disassoc": "disassoc", "eapol": "handshake grab",
@@ -5097,6 +5101,7 @@ _KIND_LABEL = {
     "probe": "probe leak", "arp": "ARP spoof", "dhcp": "rogue DHCP",
     "c2": "C2 / backdoor", "exfil": "exfil", "ssh_bruteforce": "SSH brute-force",
     "usb_insert": "USB insert", "ble_stalker": "BLE stalker",
+    "canary_tripped": "canary tripped",
 }
 _CAT_ORDER = [("RF", "RF / WiFi airspace", "bad"), ("LAN", "LAN / wire", "warn"),
               ("HOST", "Host / network", "bad"), ("PHYS", "Physical / proximity", "warn")]
@@ -5926,6 +5931,284 @@ def do_av_check(state):
 
 
 # ---------------------------------------------------------------------------
+# CANARY FILES — decoy files that trip if anything on this box reads/touches them
+# ---------------------------------------------------------------------------
+# Deliberately enticing names, deliberately FAKE content (no real-looking secret
+# format that a tool could misuse) — the decoy only has to look worth reading to
+# an attacker/implant poking around $HOME; AEGIS's own honesty obligation is about
+# what it REPORTS, not about disguising a trap, which is the whole point of a canary.
+_CANARY_FILES = [
+    ("passwords_backup.txt",
+     "gmail: [REDACTED]\nbank: [REDACTED]\nrouter admin: [REDACTED]\n"
+     "-- AEGIS CANARY: this is a decoy file with no real credentials. If anything\n"
+     "-- other than AEGIS touched it, that access is what tripped this trap. --\n"),
+    ("crypto_wallet_seed.txt",
+     "seed phrase (12 words): [REDACTED REDACTED REDACTED REDACTED REDACTED REDACTED]\n"
+     "-- AEGIS CANARY: decoy, not a real wallet. A read here is the signal. --\n"),
+    ("ssh_backup_key",
+     "-----BEGIN OPENSSH PRIVATE KEY-----\n" + ("A" * 64 + "\n") * 4 +
+     "-----END OPENSSH PRIVATE KEY-----\n"
+     "# AEGIS CANARY: not a usable key. A read here is the signal.\n"),
+    (".env.backup",
+     "AWS_SECRET_ACCESS_KEY=REDACTED\nDATABASE_URL=postgres://REDACTED\n"
+     "# AEGIS CANARY: decoy, no real secrets. A read here is the signal.\n"),
+]
+
+
+def _canary_registry_path(state):
+    return os.path.join(state["settings"].get("workdir", WORKDIR_DEFAULT), "canaries.json")
+
+
+def _load_canary_registry(state):
+    try:
+        with open(_canary_registry_path(state)) as f:
+            data = json.load(f)
+        if isinstance(data, dict) and isinstance(data.get("items"), list):
+            return data
+    except Exception:
+        pass
+    return {"items": [], "auditd": False}
+
+
+def _save_canary_registry(state, reg):
+    try:
+        os.makedirs(os.path.dirname(_canary_registry_path(state)), exist_ok=True)
+        with open(_canary_registry_path(state), "w") as f:
+            json.dump(reg, f, indent=2)
+    except Exception:
+        pass
+
+
+def _canary_locations(state):
+    """Where decoys live: AEGIS's own workdir + (if present) your real $HOME and
+    Desktop/Documents — real-looking spots without inventing folders you don't have."""
+    home = os.path.expanduser("~")
+    locs = [os.path.join(state["settings"].get("workdir", WORKDIR_DEFAULT), "canaries")]
+    for sub in ("", "Desktop", "Documents"):
+        p = os.path.join(home, sub) if sub else home
+        if os.path.isdir(p) and p not in locs:
+            locs.append(p)
+    return locs
+
+
+def _mount_atime_mode(path):
+    """Which atime behaviour the filesystem UNDER `path` actually uses — read
+    straight from /proc/mounts (never assumed), so the canary check can state
+    honestly whether a plain READ will even move the timestamp. relatime (the
+    modern default) still bumps atime on the FIRST read after this file's mtime,
+    which is exactly what a freshly-planted canary needs."""
+    best = ("", "relatime")  # Linux default since ~2.6.30 when nothing else matches
+    try:
+        path = os.path.realpath(path)
+        with open("/proc/mounts") as f:
+            for ln in f:
+                parts = ln.split()
+                if len(parts) < 4:
+                    continue
+                mnt, opts = parts[1], parts[3].split(",")
+                if path.startswith(mnt) and len(mnt) >= len(best[0]):
+                    if "noatime" in opts:
+                        mode = "noatime"
+                    elif "strictatime" in opts:
+                        mode = "strictatime"
+                    elif "relatime" in opts:
+                        mode = "relatime"
+                    else:
+                        mode = "relatime"
+                    best = (mnt, mode)
+    except Exception:
+        pass
+    return best[1]
+
+
+def setup_canaries(state):
+    """Plant the decoy set (idempotent — skips any that already exist) and record
+    each one's baseline stat(). Real disk writes, reported via _machine_change.
+    Writes real files into $HOME/Desktop/Documents, not just the AEGIS workdir —
+    same bar as the other machine-changing HARDEN actions, so it refuses outside
+    an interactive TTY (never auto-plants from a headless/scripted run)."""
+    if not _TTY:
+        return _load_canary_registry(state), []
+    reg = _load_canary_registry(state)
+    known = {it["path"] for it in reg["items"]}
+    created = []
+    for d in _canary_locations(state):
+        try:
+            os.makedirs(d, exist_ok=True)
+        except Exception:
+            continue
+        for name, content in _CANARY_FILES:
+            p = os.path.join(d, name)
+            if p in known or os.path.exists(p):
+                continue
+            try:
+                with open(p, "w") as f:
+                    f.write(content)
+                os.chmod(p, 0o600)
+                st = os.stat(p)
+                reg["items"].append({
+                    "path": p, "planted": datetime.now().isoformat(timespec="seconds"),
+                    "atime_mode": _mount_atime_mode(p),
+                    "baseline": {"atime_ns": st.st_atime_ns, "mtime_ns": st.st_mtime_ns,
+                                 "size": st.st_size},
+                    "tripped": False,
+                })
+                created.append(p)
+            except Exception:
+                continue
+    if created:
+        _machine_change(state, f"canaries: planted {len(created)} decoy file(s)")
+    # Best-effort real attribution via auditd, root-only, never required.
+    reg["auditd"] = False
+    if have("auditctl") and os.geteuid() == 0:
+        ok = True
+        for it in reg["items"]:
+            rc, _, _ = run(["auditctl", "-w", it["path"], "-p", "r", "-k", "aegis_canary"], timeout=5)
+            ok = ok and rc == 0
+        reg["auditd"] = ok
+    _save_canary_registry(state, reg)
+    return reg, created
+
+
+def _canary_ausearch_hits(path):
+    """Real reader attribution (exe/uid) for one canary path via auditd — only
+    called when an auditctl watch is actually active; never fabricated."""
+    hits = []
+    rc, o, _ = run(["ausearch", "-k", "aegis_canary", "--start", "today"], timeout=8)
+    if rc not in (0, 1):  # ausearch returns 1 when there are simply no matching events
+        return hits
+    for block in o.split("----"):
+        if path not in block:
+            continue
+        exe = re.search(r'exe="([^"]+)"', block)
+        uid = re.search(r'\bauid=(\d+)', block)
+        ts = re.search(r'msg=audit\(([\d.]+):', block)
+        hits.append({
+            "exe": exe.group(1) if exe else "?",
+            "uid": uid.group(1) if uid else "?",
+            "ts": datetime.fromtimestamp(float(ts.group(1))).isoformat(timespec="seconds") if ts else "?",
+        })
+    return hits
+
+
+def check_canaries(state, reg=None):
+    """Re-stat every planted canary. Honest per-item verdict: TRIPPED only when
+    the evidence actually supports it for THAT file's real atime_mode — a
+    noatime filesystem never claims a read was detected, it says so."""
+    if not (isinstance(reg, dict) and isinstance(reg.get("items"), list)):
+        reg = _load_canary_registry(state)
+    results = []
+    for it in reg["items"]:
+        if not isinstance(it, dict) or "path" not in it or "baseline" not in it:
+            continue
+        p = it["path"]
+        if not os.path.exists(p):
+            results.append({"path": p, "verdict": "MISSING", "detail": "canary file is GONE — removed"})
+            continue
+        try:
+            st = os.stat(p)
+        except Exception:
+            results.append({"path": p, "verdict": "ERROR", "detail": "could not stat"})
+            continue
+        base = it["baseline"]
+        mode = it.get("atime_mode", "relatime")
+        reasons = []
+        if st.st_mtime_ns != base["mtime_ns"] or st.st_size != base["size"]:
+            reasons.append("content/mtime changed (written or touched)")
+        if mode != "noatime" and st.st_atime_ns > base["atime_ns"]:
+            reasons.append("atime advanced (read)")
+        atd_hits = _canary_ausearch_hits(p) if reg.get("auditd") else []
+        if atd_hits:
+            reasons.append(f"auditd saw {len(atd_hits)} real access event(s)")
+        verdict = "TRIPPED" if reasons else "clean"
+        results.append({"path": p, "verdict": verdict, "detail": "; ".join(reasons),
+                        "atime_mode": mode, "auditd_hits": atd_hits})
+    return results
+
+
+def do_canaries(state):
+    clear(); banner()
+    _bar("CANARY FILES", "decoys that tell you WHEN something pokes around", accent="warn")
+    reg = _load_canary_registry(state)
+    if not reg["items"]:
+        print(f"\n  {C('dim')}no canaries planted yet.{RESET}")
+        if not _TTY:
+            return
+        if confirm("plant the decoy set now (home + Desktop/Documents + AEGIS workdir)?"):
+            reg, created = setup_canaries(state)
+            print(f"\n  {C('ok')}planted {len(created)} canary file(s):{RESET}")
+            for p in created:
+                print(f"    {C('dim')}{p}{RESET}")
+            if reg.get("auditd"):
+                print(f"\n  {C('ok')}auditd watch armed — real reader (exe/uid) will be attributed.{RESET}")
+            else:
+                modes = {it.get("atime_mode") for it in reg["items"]}
+                if "noatime" in modes:
+                    print(f"\n  {C('warn')}⚠ this filesystem mounts noatime — a plain READ will NOT be")
+                    print("  detected on that canary (only writes/deletes will). Run AEGIS as root")
+                    print(f"  so auditd attribution can be armed for reliable read detection.{RESET}")
+                else:
+                    print(f"\n  {C('dim')}atime mode: {', '.join(modes) or '?'} — a first read after planting")
+                    print(f"  will be caught; re-run as root to arm auditd for exact reader attribution.{RESET}")
+        ask(f"\n{C('dim')}enter…{RESET}")
+        return
+    results = check_canaries(state, reg)
+    tripped = [r for r in results if r["verdict"] == "TRIPPED"]
+    missing = [r for r in results if r["verdict"] == "MISSING"]
+    print(f"\n  {len(reg['items'])} canary file(s) watched"
+          f"{' · auditd-attributed' if reg.get('auditd') else ''}\n")
+    for r in results:
+        col = C("bad") if r["verdict"] in ("TRIPPED", "MISSING") else C("ok")
+        print(f"  {col}{r['verdict']:<8}{RESET} {C('dim')}{r['path']}{RESET}")
+        if r.get("detail"):
+            print(f"           {C('warn')}{r['detail']}{RESET}")
+        for h in r.get("auditd_hits", [])[:4]:
+            print(f"           {C('bad')}→ {h['exe']} (uid {h['uid']}) at {h['ts']}{RESET}")
+    if tripped or missing:
+        for r in tripped:
+            _log_attack(state, "canary_tripped", src=(r.get("auditd_hits", [{}])[0].get("exe", "") if r.get("auditd_hits") else "local"),
+                        target="YOU (host)", detail=f"{r['path']}: {r['detail']}")
+        for r in missing:
+            _log_attack(state, "canary_tripped", src="local", target="YOU (host)",
+                        detail=f"{r['path']}: canary file removed")
+        notify(state, "⚠ AEGIS: canary tripped",
+               f"{len(tripped)+len(missing)} decoy file(s) show real activity", urgent=True)
+        # a tripped canary is a one-shot alarm — rebaseline so re-checking shows fresh state
+        for it in reg["items"]:
+            if os.path.exists(it["path"]):
+                st = os.stat(it["path"])
+                it["baseline"] = {"atime_ns": st.st_atime_ns, "mtime_ns": st.st_mtime_ns,
+                                  "size": st.st_size}
+                it["tripped"] = True
+        _save_canary_registry(state, reg)
+    else:
+        print(f"\n  {C('ok')}✓ no canary activity since last check.{RESET}")
+    if _TTY:
+        ch = ask(f"\n  {C('dim')}[p]=plant more · [x]=remove all · enter=back: {RESET}").strip().lower()
+        if ch == "p":
+            reg2, created = setup_canaries(state)
+            print(f"  {C('ok')}planted {len(created)} more.{RESET}" if created else
+                  f"  {C('dim')}nothing new to plant.{RESET}")
+            ask(f"{C('dim')}enter…{RESET}")
+        elif ch == "x" and confirm("remove every planted canary file + the auditd watch?"):
+            n = 0
+            for it in reg["items"]:
+                try:
+                    os.remove(it["path"]); n += 1
+                except Exception:
+                    pass
+                if reg.get("auditd"):
+                    run(["auditctl", "-W", it["path"], "-k", "aegis_canary"], timeout=5)
+            _machine_change(state, f"canaries: removed {n} decoy file(s)")
+            try:
+                os.remove(_canary_registry_path(state))
+            except Exception:
+                pass
+            print(f"  {C('ok')}removed {n} canary file(s).{RESET}")
+            ask(f"{C('dim')}enter…{RESET}")
+
+
+# ---------------------------------------------------------------------------
 # HARDEN MY WIFI ROUTER — advisory checklist (honest: can't read your router)
 # ---------------------------------------------------------------------------
 def do_wifi_advice(state):
@@ -6303,6 +6586,10 @@ FUNC_HELP = {
           "lsusb snapshot diff + optional live udevadm monitor.", "nothing", "detect physical tampering"),
     "y": ("Camera / mic monitor", "Shows whether your camera or microphone is being used right now, and by what process.",
           "lsof on /dev/video* + /proc/asound capture state.", "nothing", "catch spyware watching/listening"),
+    "cv": ("Canary files", "Plants decoy files (fake password backup, wallet seed, SSH key, .env) in $HOME/Desktop/Documents and your AEGIS workdir, then tells you honestly if anything touched one — a real read, write, or deletion means something other than you went looking through your files.",
+           "stat()-diffs each decoy vs its planted baseline (mtime/size always; atime read-detection depends on the filesystem's real mount mode, checked live via /proc/mounts); as root, arms a real auditd watch (-k aegis_canary) for exact reader attribution (exe/uid/time) instead of the atime heuristic.",
+           "nothing (root only improves attribution accuracy, never required)",
+           "know the moment malware, a nosy process, or a physical intruder goes digging — before they find anything real"),
     "t": ("Harden my WiFi router", "A checklist of exactly how to close every door LANCUT knocks on — WPA3, PMF, disable WPS, strong passphrase, etc.",
           "advisory guide (can't read your router).", "nothing", "fix your wifi at the source"),
     "0": ("OMNIVIEW — see everything", "One live screen of EVERYTHING around you: who's deauthing whom (from→to, anyone in range), all APs + clients in the air, nearby Bluetooth, and every host on your LAN — refreshing continuously.",
@@ -8019,7 +8306,7 @@ class _PmkidWatchScreen(Screen):
                     cols = (rl.decode("utf-8", "replace").rstrip("\n").split("\t")
                             + [""] * ncol)[:ncol]
                     cols = [c.strip() for c in cols]
-                    sub, sa, bssid, etype = cols[0], cols[1], cols[2], cols[3]
+                    sub, sa, bssid = cols[0], cols[1], cols[2]
                     pmkid = any(cols[4:])          # any PMKID field populated
                     h = sub.lower().replace("0x", "").lstrip("0") or "0"
                     with self._lock:
@@ -9276,6 +9563,7 @@ MENU = [
     ("i", "Device dossier", "profile one host (ports+vendor)", do_dossier, True),
     ("v", "USB / evil-maid watch", "new USB device = tampering?", do_usb_watch, True),
     ("y", "Camera / mic monitor", "is anything watching/listening?", do_av_check, True),
+    ("cv", "Canary files", "decoys that trip if someone pokes your files ★", do_canaries, True),
     ("sect", "HARDEN"),
     ("5", "Lock down Bluetooth", "power off / non-discoverable", do_harden_bt, True),
     ("6", "Randomize MAC", "stop hardware-MAC tracking (sudo)", do_harden_mac, True),
