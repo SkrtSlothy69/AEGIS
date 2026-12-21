@@ -1979,7 +1979,7 @@ def do_harden_firewall(state):
         ruleset = _build_aegis_fw_ruleset(allowed)
         print(f"\n  ruleset to load:\n{C('dim')}" + "\n".join("    " + l for l in ruleset.splitlines()) + RESET)
     print(f"\n  {C('warn')}make sure you have a local console — this could cut remote access "
-          "if you're on SSH and don't allow your port.{RESET}")
+          f"if you're on SSH and don't allow your port.{RESET}")
     if not confirm("apply this default-deny firewall now (via sudo)?"):
         print("cancelled."); ask("enter…"); return
     tmp = os.path.join(state["settings"].get("workdir", WORKDIR_DEFAULT), "aegis.nft")
