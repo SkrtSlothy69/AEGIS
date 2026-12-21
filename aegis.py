@@ -5797,12 +5797,53 @@ def _tail_file(path, n=1):
         return []
 
 
+def _watch_service_path():
+    return os.path.expanduser("~/.config/systemd/user/aegis-watch.service")
+
+
+def _watch_service_unit(interval=300):
+    py = sys.executable or "python3"
+    path = os.path.abspath(__file__)
+    return (
+        "[Unit]\n"
+        "Description=AEGIS headless OPSEC sentinel (--watch)\n"
+        "After=network-online.target\n\n"
+        "[Service]\n"
+        f'ExecStart={py} "{path}" --watch={int(interval)}\n'
+        "Restart=on-failure\n"
+        "RestartSec=10\n\n"
+        "[Install]\n"
+        "WantedBy=default.target\n"
+    )
+
+
+def _watch_service_status():
+    """(installed, active) — both real reads, never assumed."""
+    p = _watch_service_path()
+    installed = os.path.exists(p)
+    active = False
+    if installed and have("systemctl"):
+        rc, o, _ = run(["systemctl", "--user", "is-active", "aegis-watch.service"], timeout=6)
+        active = o.strip() == "active"
+    return installed, active
+
+
 def do_schedule(state):
     clear(); banner()
-    _bar("SCHEDULED SCANS", "nightly auto-audit", accent="ok")
+    _bar("SCHEDULED SCANS", "nightly auto-audit, or an always-on sentinel", accent="ok")
+    svc_installed, svc_active = _watch_service_status()
+    if svc_installed:
+        col = C("ok") if svc_active else C("warn")
+        print(f"\n  systemd sentinel: {col}{'running' if svc_active else 'installed but not running'}{RESET} "
+              f"{C('dim')}(--watch, continuous — this is the stronger always-on option){RESET}")
     if not have("crontab"):
-        print(f"\n  {C('warn')}crontab not available. You can instead run a systemd user timer")
-        print(f"  calling: python3 {os.path.abspath(__file__)} --scan{RESET}")
+        if not svc_installed:
+            print(f"\n  {C('warn')}crontab not available. Use [3] below to install the systemd")
+            print(f"  sentinel instead — it runs continuously, no cron needed.{RESET}")
+        if _TTY and have("systemctl"):
+            ch = ask(f"\n  {C('cy')}[3]{RESET} install systemd sentinel   "
+                     f"{C('cy')}[4]{RESET} remove it   {C('cy')}[c]{RESET} cancel\n> ").strip()
+            _do_schedule_systemd(state, ch, svc_installed)
         ask(f"\n{C('dim')}enter…{RESET}"); return
     rc, cur, _ = run(["crontab", "-l"], timeout=8)
     cur = cur if rc == 0 else ""
@@ -5825,8 +5866,14 @@ def do_schedule(state):
     if tl:
         print(f"  last log:  {C('dim')}{tl[0][:76]}{RESET}")
     print("\n  A nightly audit records your grade and desktop-alerts you if it gets")
-    print("  worse — so posture drift never goes unnoticed.")
-    print(f"\n  {C('cy')}[1]{RESET} schedule daily at 09:00   {C('cy')}[2]{RESET} remove   {C('cy')}[c]{RESET} cancel")
+    print("  worse — so posture drift never goes unnoticed. The systemd sentinel [3]")
+    print("  is stronger: it runs continuously (--watch), re-checking every few")
+    print("  minutes instead of once a night.")
+    print(f"\n  {C('cy')}[1]{RESET} schedule daily at 09:00 (cron)   {C('cy')}[2]{RESET} remove cron")
+    if have("systemctl"):
+        print(f"  {C('cy')}[3]{RESET} install always-on sentinel (systemd)   "
+              f"{C('cy')}[4]{RESET} remove it")
+    print(f"  {C('cy')}[c]{RESET} cancel")
     if not _TTY:
         print("non-interactive."); return
     ch = ask("\n> ").strip().lower()
@@ -5847,7 +5894,57 @@ def do_schedule(state):
         if rc == 0:
             _machine_change(state, "cron: removed scheduled AEGIS audit")
             print(f"  {C('ok')}removed.{RESET}")
+    elif ch in ("3", "4"):
+        _do_schedule_systemd(state, ch, svc_installed)
     ask(f"\n{C('dim')}enter…{RESET}")
+
+
+def _do_schedule_systemd(state, ch, already_installed):
+    """Install/remove the always-on AEGIS sentinel as a real systemd --user
+    service (ExecStart = this exact script, --watch). Confirm-gated, reported
+    via _machine_change, refuses outside a TTY like every other change here."""
+    if not have("systemctl"):
+        print(f"\n  {C('warn')}systemctl not available — no systemd user manager here.{RESET}")
+        return
+    p = _watch_service_path()
+    if ch == "3":
+        if already_installed:
+            print(f"\n  {C('dim')}already installed at {p}.{RESET}")
+            return
+        if not confirm("install the AEGIS sentinel as a systemd --user service "
+                       "(runs continuously, restarts on crash, survives logout "
+                       "only with `loginctl enable-linger`)?"):
+            return
+        try:
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w") as f:
+                f.write(_watch_service_unit(300))
+        except OSError as e:
+            print(f"  {C('bad')}could not write unit file: {e}{RESET}")
+            return
+        rc1, _, _ = run(["systemctl", "--user", "daemon-reload"], timeout=8)
+        rc2, _, e2 = run(["systemctl", "--user", "enable", "--now", "aegis-watch.service"], timeout=10)
+        if rc2 == 0:
+            _machine_change(state, f"systemd: installed + started aegis-watch.service ({p})")
+            print(f"  {C('ok')}sentinel installed and running.{RESET}")
+            print(f"  {C('dim')}to keep it running after you log out: "
+                  f"loginctl enable-linger {os.environ.get('USER', '$USER')}{RESET}")
+        else:
+            print(f"  {C('bad')}enable failed: {e2.strip()}{RESET}")
+    elif ch == "4":
+        if not already_installed:
+            print(f"\n  {C('dim')}not installed.{RESET}")
+            return
+        if not confirm("stop and remove the AEGIS sentinel service?"):
+            return
+        run(["systemctl", "--user", "disable", "--now", "aegis-watch.service"], timeout=10)
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+        run(["systemctl", "--user", "daemon-reload"], timeout=8)
+        _machine_change(state, "systemd: removed aegis-watch.service")
+        print(f"  {C('ok')}removed.{RESET}")
 
 
 # ---------------------------------------------------------------------------
