@@ -155,6 +155,7 @@ DEFAULT_SETTINGS = {
     "ble_scan_secs": 8,
     "ble_passes": 3,
     "known_ssids": [],   # your own networks, for rogue-AP detection
+    "extra_watch_files": [],  # your own scripts/dotfiles to fold into baseline-drift
     "home_subnet": "",   # auto-detected if empty
     "max_opsec": False,  # leave-no-trace posture: power BT back off after sweeps
     "lockdown_include_wired": False,  # also randomize the wired uplink MAC on lockdown
@@ -1549,7 +1550,7 @@ def _forensic_html(state):
         if os.path.exists(bf):
             with open(bf) as f:
                 old = json.load(f)
-            diff = _baseline_diff(old, _fingerprint(state.get("caps") or {}))
+            diff = _baseline_diff(old, _fingerprint(state))
             sev = _drift_severity(diff)
             dc = {"HIGH": "#ff5a6e", "MED": "#ffc45c", "NONE": "#50e696"}.get(sev, "#7a8699")
             parts = []
@@ -5263,9 +5264,29 @@ def _neigh_macs():
     return out
 
 
-def _fingerprint(caps):
+def _fingerprint(state_or_caps):
+    """Build the drift baseline. Accepts either a caps dict (legacy callers) or
+    the full state dict — when given state, also watches the user's extra files
+    (settings["extra_watch_files"]) and LANCUT's own script, same spirit as
+    AEGIS's self-integrity hash below."""
+    if isinstance(state_or_caps, dict) and "settings" in state_or_caps:
+        state, caps = state_or_caps, state_or_caps.get("caps") or {}
+    else:
+        state, caps = None, state_or_caps
     files = {}
     for p in _BASELINE_FILES:
+        h = _hash_file(os.path.expanduser(p))
+        if h:
+            files[p] = h
+    # User-configurable extra watch list — your own scripts/dotfiles AEGIS
+    # doesn't know about by default. Honest: a path that can't be read is just
+    # skipped, never faked.
+    extra = []
+    if state:
+        extra = state.get("settings", {}).get("extra_watch_files") or []
+    for p in extra:
+        if not isinstance(p, str):
+            continue
         h = _hash_file(os.path.expanduser(p))
         if h:
             files[p] = h
@@ -5278,6 +5299,12 @@ def _fingerprint(caps):
             files["AEGIS self (this script)"] = selfh
     except Exception:
         pass
+    # Same self-integrity for the paired LANCUT script, when present — the two
+    # panels are a matched pair (see aegis-opsec-panel memory); a tampered
+    # LANCUT is just as much an evil-maid signal as a tampered AEGIS.
+    lh = _hash_file(LANCUT_PATH) if os.path.exists(LANCUT_PATH) else None
+    if lh:
+        files["LANCUT (companion script)"] = lh
     return dict(ts=datetime.now().isoformat(timespec="seconds"),
                 listeners=sorted(_listeners_set()),
                 files=files,
@@ -5318,7 +5345,6 @@ def _drift_severity(diff):
 def do_baseline(state):
     clear(); banner()
     _bar("BASELINE DRIFT", "what changed since AEGIS last knew your box?", accent="bad")
-    caps = state.get("caps") or {}
     old = None
     try:
         with open(_baseline_file(state)) as f:
@@ -5326,7 +5352,7 @@ def do_baseline(state):
     except Exception:
         old = None
     if not old:
-        fp = _fingerprint(caps)
+        fp = _fingerprint(state)
         try:
             os.makedirs(os.path.dirname(_baseline_file(state)), exist_ok=True)
             with open(_baseline_file(state), "w") as f:
@@ -5339,7 +5365,7 @@ def do_baseline(state):
         print(f"  {C('dim')}Re-run anytime to see exactly what changed since now.{RESET}")
         ask(f"\n{C('dim')}enter…{RESET}")
         return
-    new = _fingerprint(caps)
+    new = _fingerprint(state)
     diff = _baseline_diff(old, new)
     sev = _drift_severity(diff)
     print(f"\n  {C('dim')}baseline from {old.get('ts','?')}{RESET}")
@@ -5684,9 +5710,9 @@ def _watch_cycle(settings, prev):
         if not old:
             os.makedirs(os.path.dirname(bf), exist_ok=True)
             with open(bf, "w") as f:
-                json.dump(_fingerprint(caps), f)
+                json.dump(_fingerprint(state), f)
         else:
-            diff = _baseline_diff(old, _fingerprint(caps))
+            diff = _baseline_diff(old, _fingerprint(state))
             sev = _drift_severity(diff)
             drift = f"drift:{sev}"
             if sev == "HIGH":
@@ -5954,9 +5980,45 @@ _CANARY_FILES = [
      "# AEGIS CANARY: decoy, no real secrets. A read here is the signal.\n"),
 ]
 
+# Executable PROCESS canary: an enticing script that legitimately does nothing
+# you ever run — if anything EXECUTES it, it self-reports to a shared log
+# (unambiguous evidence, not an atime guess) before doing harmless real work.
+# Name chosen to look like routine maintenance an implant/script-kiddie tool
+# might blindly run across $HOME.
+_CANARY_SCRIPT_NAME = "update_check.sh"
+
+
+def _canary_script_content(exec_log):
+    return (
+        "#!/bin/sh\n"
+        "# AEGIS CANARY (executable decoy) — running this is the signal.\n"
+        f'echo "$(date -Iseconds)|pid=$$|user=$(id -un 2>/dev/null)|script=$0" '
+        f'>> "{exec_log}" 2>/dev/null\n'
+        'echo "update check complete."\n'
+    )
+
 
 def _canary_registry_path(state):
     return os.path.join(state["settings"].get("workdir", WORKDIR_DEFAULT), "canaries.json")
+
+
+def _canary_exec_log(state):
+    return os.path.join(state["settings"].get("workdir", WORKDIR_DEFAULT), "canary_exec.log")
+
+
+def _canary_exec_hits(state, path):
+    """How many lines in the shared exec log mention this exact script path —
+    real self-reported evidence (the script writes it when and only when it is
+    actually executed), not a heuristic."""
+    n = 0
+    try:
+        with open(_canary_exec_log(state), encoding="utf-8", errors="ignore") as f:
+            for ln in f:
+                if f"script={path}" in ln:
+                    n += 1
+    except Exception:
+        pass
+    return n
 
 
 def _load_canary_registry(state):
@@ -6032,26 +6094,30 @@ def setup_canaries(state):
     reg = _load_canary_registry(state)
     known = {it["path"] for it in reg["items"]}
     created = []
+    exec_log = _canary_exec_log(state)
+    all_files = list(_CANARY_FILES) + [
+        (_CANARY_SCRIPT_NAME, _canary_script_content(exec_log))]
     for d in _canary_locations(state):
         try:
             os.makedirs(d, exist_ok=True)
         except Exception:
             continue
-        for name, content in _CANARY_FILES:
+        for name, content in all_files:
             p = os.path.join(d, name)
             if p in known or os.path.exists(p):
                 continue
+            executable = name == _CANARY_SCRIPT_NAME
             try:
                 with open(p, "w") as f:
                     f.write(content)
-                os.chmod(p, 0o600)
+                os.chmod(p, 0o700 if executable else 0o600)
                 st = os.stat(p)
                 reg["items"].append({
                     "path": p, "planted": datetime.now().isoformat(timespec="seconds"),
                     "atime_mode": _mount_atime_mode(p),
                     "baseline": {"atime_ns": st.st_atime_ns, "mtime_ns": st.st_mtime_ns,
                                  "size": st.st_size},
-                    "tripped": False,
+                    "tripped": False, "executable": executable, "exec_hits": 0,
                 })
                 created.append(p)
             except Exception:
@@ -6120,9 +6186,16 @@ def check_canaries(state, reg=None):
         atd_hits = _canary_ausearch_hits(p) if reg.get("auditd") else []
         if atd_hits:
             reasons.append(f"auditd saw {len(atd_hits)} real access event(s)")
+        new_exec = 0
+        if it.get("executable"):
+            seen = _canary_exec_hits(state, p)
+            new_exec = seen - it.get("exec_hits", 0)
+            if new_exec > 0:
+                reasons.append(f"EXECUTED {new_exec} time(s) — self-reported, unambiguous")
+            it["exec_hits"] = seen
         verdict = "TRIPPED" if reasons else "clean"
         results.append({"path": p, "verdict": verdict, "detail": "; ".join(reasons),
-                        "atime_mode": mode, "auditd_hits": atd_hits})
+                        "atime_mode": mode, "auditd_hits": atd_hits, "exec_hits": new_exec})
     return results
 
 
@@ -6183,6 +6256,7 @@ def do_canaries(state):
         _save_canary_registry(state, reg)
     else:
         print(f"\n  {C('ok')}✓ no canary activity since last check.{RESET}")
+    _save_canary_registry(state, reg)  # persist exec_hits counters either way
     if _TTY:
         ch = ask(f"\n  {C('dim')}[p]=plant more · [x]=remove all · enter=back: {RESET}").strip().lower()
         if ch == "p":
@@ -6315,6 +6389,13 @@ def do_settings(state):
             v = ask("  your network names (comma-separated), blank keeps: ").strip()
             if v:
                 s["known_ssids"] = [x.strip() for x in v.split(",") if x.strip()]
+        elif pending == "watchfiles":
+            print(f"\n  current: {', '.join(s.get('extra_watch_files', [])) or '(none)'}")
+            print(f"  {C('dim')}your own scripts/dotfiles — a change here shows up as")
+            print(f"  baseline drift, same as AEGIS's own self-integrity hash.{RESET}")
+            v = ask("  paths to watch (comma-separated), blank keeps: ").strip()
+            if v:
+                s["extra_watch_files"] = [x.strip() for x in v.split(",") if x.strip()]
         save_settings(s)
     save_settings(s)
 
@@ -6586,10 +6667,10 @@ FUNC_HELP = {
           "lsusb snapshot diff + optional live udevadm monitor.", "nothing", "detect physical tampering"),
     "y": ("Camera / mic monitor", "Shows whether your camera or microphone is being used right now, and by what process.",
           "lsof on /dev/video* + /proc/asound capture state.", "nothing", "catch spyware watching/listening"),
-    "cv": ("Canary files", "Plants decoy files (fake password backup, wallet seed, SSH key, .env) in $HOME/Desktop/Documents and your AEGIS workdir, then tells you honestly if anything touched one — a real read, write, or deletion means something other than you went looking through your files.",
-           "stat()-diffs each decoy vs its planted baseline (mtime/size always; atime read-detection depends on the filesystem's real mount mode, checked live via /proc/mounts); as root, arms a real auditd watch (-k aegis_canary) for exact reader attribution (exe/uid/time) instead of the atime heuristic.",
+    "cv": ("Canary files", "Plants decoy files (fake password backup, wallet seed, SSH key, .env) PLUS one executable decoy script (update_check.sh) in $HOME/Desktop/Documents and your AEGIS workdir, then tells you honestly if anything touched or ran one — a real read, write, deletion, or EXECUTION means something other than you went looking through (or running things in) your files.",
+           "stat()-diffs each decoy vs its planted baseline (mtime/size always; atime read-detection depends on the filesystem's real mount mode, checked live via /proc/mounts); the script canary self-reports to a shared log the instant it's actually executed — unambiguous, not a heuristic; as root, arms a real auditd watch (-k aegis_canary) for exact reader attribution (exe/uid/time) too.",
            "nothing (root only improves attribution accuracy, never required)",
-           "know the moment malware, a nosy process, or a physical intruder goes digging — before they find anything real"),
+           "know the moment malware, a nosy process, or a physical intruder goes digging — or runs something — before they find anything real"),
     "t": ("Harden my WiFi router", "A checklist of exactly how to close every door LANCUT knocks on — WPA3, PMF, disable WPS, strong passphrase, etc.",
           "advisory guide (can't read your router).", "nothing", "fix your wifi at the source"),
     "0": ("OMNIVIEW — see everything", "One live screen of EVERYTHING around you: who's deauthing whom (from→to, anyone in range), all APs + clients in the air, nearby Bluetooth, and every host on your LAN — refreshing continuously.",
@@ -7497,6 +7578,9 @@ class _SettingsScreen(Screen):
             ("s", "BLE scan secs", "text", str(s.get("ble_scan_secs", ""))),
             ("k", "my networks", "text",
              ", ".join(s.get("known_ssids", [])) or "(none)"),
+            ("x", "extra watch files", "text",
+             f"{len(s.get('extra_watch_files', []))} file(s)"
+             if s.get("extra_watch_files") else "(none)"),
         ]
 
     def draw(self, cv, P, D):
@@ -7541,9 +7625,9 @@ class _SettingsScreen(Screen):
             s["max_opsec"] = not s.get("max_opsec", False)
         elif key == "i":
             s["lockdown_include_wired"] = not s.get("lockdown_include_wired", False)
-        elif key in ("w", "p", "s", "k"):
+        elif key in ("w", "p", "s", "k", "x"):
             self.pending = {"w": "workdir", "p": "passes",
-                            "s": "secs", "k": "ssids"}[key]
+                            "s": "secs", "k": "ssids", "x": "watchfiles"}[key]
             return 'quit'
         self._full = True
         return None
