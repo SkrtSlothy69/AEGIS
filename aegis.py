@@ -156,6 +156,7 @@ DEFAULT_SETTINGS = {
     "ble_passes": 3,
     "known_ssids": [],   # your own networks, for rogue-AP detection
     "extra_watch_files": [],  # your own scripts/dotfiles to fold into baseline-drift
+    "fw_allowed_ports": [],   # tcp:PORT / udp:PORT the default-deny firewall should let through
     "home_subnet": "",   # auto-detected if empty
     "max_opsec": False,  # leave-no-trace posture: power BT back off after sweeps
     "lockdown_include_wired": False,  # also randomize the wired uplink MAC on lockdown
@@ -183,7 +184,7 @@ ACTIVITY = {
     "cv": "change",  # plants decoy files on disk (first run) / removes them (x)
     "rc": "silent",  # detection-coverage / range check (read-only)
     "3": "probe", "4": "probe", "i": "probe",                      # BLE / ARP / port scan
-    "5": "change", "6": "change", "7": "change", "d": "change",
+    "5": "change", "6": "change", "7": "change", "vk": "change", "d": "change",
     "n": "change", "8": "change", "9": "change", "e": "change",
 }
 ACT_GLYPH = {"silent": ("○", "ok"), "probe": ("◐", "warn"), "change": ("◆", "cy")}
@@ -1887,6 +1888,76 @@ def do_harden_mac(state):
     ask(f"{C('dim')}enter…{RESET}")
 
 
+def _parse_fw_port(entry):
+    """'tcp:22' / 'tcp/22' -> ('tcp','22'). None if unparseable — a bad entry is
+    just dropped from the ruleset, never guessed at."""
+    if not isinstance(entry, str):
+        return None
+    m = re.match(r"\s*(tcp|udp)\s*[:/]\s*(\d{1,5})\s*$", entry, re.I)
+    if not m or not (0 < int(m.group(2)) < 65536):
+        return None
+    return m.group(1).lower(), m.group(2)
+
+
+def _build_aegis_fw_ruleset(allowed_ports=None):
+    """The one place that builds AEGIS's default-deny inbound ruleset, used by
+    the standalone Harden action AND by lockdown/go-dark, so your own allowed
+    ports are honored everywhere instead of three divergent copies."""
+    allow_lines = []
+    for proto in ("tcp", "udp"):
+        ports = list(dict.fromkeys(
+            p for pr, p in (x for x in (_parse_fw_port(e) for e in (allowed_ports or []))
+                           if x) if pr == proto))
+        if ports:
+            allow_lines.append(f"    {proto} dport {{ {', '.join(ports)} }} accept  "
+                               f"# your allowed ports")
+    extra = ("\n" + "\n".join(allow_lines)) if allow_lines else (
+        "    # add your own allowed ports in Settings or Harden > Firewall > edit")
+    return (
+        "table inet aegis {\n"
+        "  chain input {\n"
+        "    type filter hook input priority 0; policy drop;\n"
+        "    ct state established,related accept\n"
+        "    ct state invalid drop\n"
+        "    iif lo accept\n"
+        "    ip protocol icmp accept\n"
+        "    ip6 nexthdr icmpv6 accept\n"
+        f"{extra}\n"
+        "  }\n"
+        "}\n"
+    )
+
+
+def _edit_fw_allowed_ports(state):
+    """Interactive allow-port editor — add/remove tcp/udp ports the firewall
+    should let through, same text-prompt style as the known-SSID editor."""
+    s = state["settings"]
+    cur = s.get("fw_allowed_ports") or []
+    while True:
+        print(f"\n  allowed ports: {', '.join(cur) or '(none)'}")
+        print(f"  {C('cy')}[a]{RESET}dd e.g. tcp:22   {C('cy')}[r]{RESET}emove   "
+              f"{C('cy')}[enter]{RESET} done")
+        ch = ask("> ").strip().lower()
+        if ch == "a":
+            v = ask("  add (proto:port, e.g. tcp:22): ").strip()
+            parsed = _parse_fw_port(v)
+            if parsed:
+                norm = f"{parsed[0]}:{parsed[1]}"
+                if norm not in cur:
+                    cur.append(norm)
+            else:
+                print(f"  {C('warn')}couldn't parse '{v}' — use tcp:PORT or udp:PORT.{RESET}")
+        elif ch == "r" and cur:
+            v = ask("  remove which (exact text): ").strip()
+            if v in cur:
+                cur.remove(v)
+        else:
+            break
+    s["fw_allowed_ports"] = cur
+    save_settings(s)
+    return cur
+
+
 def do_harden_firewall(state):
     clear(); banner()
     _bar("HARDEN · FIREWALL", "default-deny inbound")
@@ -1894,21 +1965,19 @@ def do_harden_firewall(state):
     print(f"  {C('warn')}this blocks new inbound connections; outbound + established stay open.{RESET}")
     if not have("nft"):
         print(f"\n{C('bad')}nftables (nft) not installed.{RESET}"); ask("enter…"); return
-    ruleset = (
-        "table inet aegis {\n"
-        "  chain input {\n"
-        "    type filter hook input priority 0; policy drop;\n"
-        "    ct state established,related accept\n"
-        "    iif lo accept\n"
-        "    ip protocol icmp accept\n"
-        "    ip6 nexthdr icmpv6 accept\n"
-        "    # add your own allowed ports here, e.g.:  tcp dport 22 accept\n"
-        "  }\n"
-        "}\n"
-    )
+    allowed = state["settings"].get("fw_allowed_ports") or []
+    ruleset = _build_aegis_fw_ruleset(allowed)
     print(f"\n  ruleset to load:\n{C('dim')}" + "\n".join("    " + l for l in ruleset.splitlines()) + RESET)
     if not _TTY:
         print("non-interactive: not executed."); return
+    ch = ask(f"\n  {C('cy')}[enter]{RESET} apply as shown   {C('cy')}[e]{RESET}dit allowed ports   "
+             f"{C('cy')}[c]{RESET}ancel: ").strip().lower()
+    if ch == "c":
+        print("cancelled."); ask("enter…"); return
+    if ch == "e":
+        allowed = _edit_fw_allowed_ports(state)
+        ruleset = _build_aegis_fw_ruleset(allowed)
+        print(f"\n  ruleset to load:\n{C('dim')}" + "\n".join("    " + l for l in ruleset.splitlines()) + RESET)
     print(f"\n  {C('warn')}make sure you have a local console — this could cut remote access "
           "if you're on SSH and don't allow your port.{RESET}")
     if not confirm("apply this default-deny firewall now (via sudo)?"):
@@ -1921,7 +1990,9 @@ def do_harden_firewall(state):
         print(f"{C('bad')}could not write ruleset: {e}{RESET}"); ask("enter…"); return
     rc, o, e = run(["sudo", "nft", "-f", tmp], timeout=15)
     if rc == 0:
-        _machine_change(state, f"firewall: loaded nftables default-deny table 'aegis' (from {tmp})")
+        _machine_change(state, f"firewall: loaded nftables default-deny table 'aegis' (from {tmp})"
+                        + (f" with {len(allowed)} allowed port(s)" if allowed else ""))
+        _persist_recovery(state, firewall=True)
         print(f"{C('ok')}firewall active (table inet aegis).{RESET}")
         print(f"{C('dim')}remove with: sudo nft delete table inet aegis{RESET}")
     else:
@@ -1937,21 +2008,6 @@ def _random_laa_mac():
     b = list(secrets.token_bytes(6))
     b[0] = (b[0] & 0xFC) | 0x02  # set LAA bit, clear multicast bit
     return ":".join(f"{x:02x}" for x in b)
-
-
-AEGIS_NFT_RULESET = (
-    "table inet aegis {\n"
-    "  chain input {\n"
-    "    type filter hook input priority 0; policy drop;\n"
-    "    ct state established,related accept\n"
-    "    ct state invalid drop\n"
-    "    iif lo accept\n"
-    "    ip protocol icmp accept\n"
-    "    ip6 nexthdr icmpv6 accept\n"
-    "    # allow your own services by uncommenting, e.g.:  tcp dport 22 accept\n"
-    "  }\n"
-    "}\n"
-)
 
 
 def _lockdown_file(state):
@@ -2353,7 +2409,7 @@ def do_lockdown(state):
             tmp = os.path.join(state["settings"].get("workdir", WORKDIR_DEFAULT), "aegis.nft")
             try:
                 with open(tmp, "w") as f:
-                    f.write(AEGIS_NFT_RULESET)
+                    f.write(_build_aegis_fw_ruleset(state["settings"].get("fw_allowed_ports")))
                 rc, o, e = run(["sudo", "nft", "-f", tmp], timeout=15)
                 if rc == 0:
                     _machine_change(state, "firewall: default-deny table inet aegis loaded (lockdown)")
@@ -2420,6 +2476,8 @@ def do_restore(state):
         print("    · Bluetooth: power back ON")
     if ld.get("firewall"):
         print("    · firewall: delete table inet aegis")
+    if ld.get("vpn_killswitch"):
+        print("    · VPN killswitch: delete table inet aegis_vpnls")
     if ld.get("services_disabled"):
         print(f"    · re-enable: {', '.join(ld['services_disabled'])}")
     if ld.get("services_enabled"):
@@ -2468,6 +2526,17 @@ def do_restore(state):
             msg = e.strip() or "failed"
             print(f"  {C('warn')}firewall remove: {msg}{RESET}")
             failures.append(f"firewall: {msg}")
+    if ld.get("vpn_killswitch"):
+        rc, o, e = run(["sudo", "nft", "delete", "table", "inet", "aegis_vpnls"], timeout=10)
+        if rc == 0 or "No such file" in e:
+            _machine_change(state, "VPN killswitch: removed table inet aegis_vpnls (restore)")
+            print(f"  {C('ok')}VPN killswitch removed — normal outbound restored.{RESET}")
+            ld["vpn_killswitch"] = False
+            _save_lockdown(state, ld)
+        else:
+            msg = e.strip() or "failed"
+            print(f"  {C('warn')}VPN killswitch remove: {msg}{RESET}")
+            failures.append(f"VPN killswitch: {msg}")
     for s in list(ld.get("services_disabled", [])):
         rc, o, e = run(["sudo", "systemctl", "enable", "--now", s], timeout=12)
         if rc == 0:
@@ -2525,9 +2594,9 @@ def do_restore(state):
             _save_lockdown(state, ld)
     state["caps"] = probe_capabilities()
     pending = (ld.get("macs") or ld.get("bt_was_powered") or ld.get("firewall")
-               or ld.get("services_disabled") or ld.get("wifi_down")
-               or ld.get("services_enabled") or ld.get("dns_dropins")
-               or ld.get("resolv_backup"))
+               or ld.get("vpn_killswitch") or ld.get("services_disabled")
+               or ld.get("wifi_down") or ld.get("services_enabled")
+               or ld.get("dns_dropins") or ld.get("resolv_backup"))
     if pending:
         _save_lockdown(state, ld)
         print(f"\n  {C('warn')}Restore incomplete — recovery record kept for retry.{RESET}")
@@ -2540,6 +2609,131 @@ def do_restore(state):
             pass
         print(f"\n  {C('ok')}Restore complete. Recovery record removed.{RESET}")
     ask(f"\n{C('dim')}enter…{RESET}")
+
+
+# ---------------------------------------------------------------------------
+# VPN LEAK KILLSWITCH — block outbound off the tunnel if the VPN ever drops
+# ---------------------------------------------------------------------------
+def _wg_endpoints(iface):
+    """Real peer endpoint IPs for a WireGuard interface, via `wg show`. Empty
+    (not fabricated) if the interface isn't WireGuard or has no peers yet."""
+    rc, o, _ = run(["sudo", "wg", "show", iface, "endpoints"], timeout=8)
+    if rc != 0:
+        return []
+    ips = []
+    for line in o.splitlines():
+        parts = line.split()
+        if len(parts) >= 2:
+            m = re.match(r"([\d.]+|\[[0-9a-f:]+\]):(\d+)$", parts[1], re.I)
+            if m:
+                ips.append(m.group(1).strip("[]"))
+    return list(dict.fromkeys(ips))
+
+
+def _is_wireguard_iface(iface):
+    if not iface or not have("wg"):
+        return False
+    rc, _, _ = run(["sudo", "wg", "show", iface], timeout=8)
+    return rc == 0
+
+
+def _build_vpn_killswitch_ruleset(vpn_if, endpoint_ips):
+    """Block ALL new outbound EXCEPT via the tunnel, loopback, DHCP lease
+    renewal, and the tunnel's own handshake to its real endpoint IP(s) — the
+    one thing that must reach the internet directly for the tunnel to work at
+    all. Nothing here touches inbound (the separate 'aegis' table handles that)."""
+    ep_line = (f"    ip daddr {{ {', '.join(endpoint_ips)} }} accept  "
+              f"# VPN handshake — must bypass to keep the tunnel alive\n"
+              if endpoint_ips else "")
+    return (
+        "table inet aegis_vpnls {\n"
+        "  chain output {\n"
+        "    type filter hook output priority 0; policy drop;\n"
+        "    oifname \"lo\" accept\n"
+        "    ct state established,related accept\n"
+        f"    oifname \"{vpn_if}\" accept\n"
+        f"{ep_line}"
+        "    udp dport { 67, 68 } accept  # DHCP lease renewal on the physical NIC\n"
+        "  }\n"
+        "}\n"
+    )
+
+
+def do_vpn_killswitch(state):
+    clear(); banner()
+    _bar("VPN LEAK KILLSWITCH", "block outbound off the tunnel if it ever drops", accent="bad")
+    caps = state.get("caps") or {}
+    dev, gw = caps.get("route_dev", ""), caps.get("gw", "")
+    installed = False
+    if have("nft"):
+        rc, _, _ = run(["sudo", "nft", "list", "table", "inet", "aegis_vpnls"], timeout=8)
+        installed = rc == 0
+    if installed:
+        print(f"\n  {C('ok')}killswitch is currently ACTIVE (table inet aegis_vpnls).{RESET}")
+        if not _TTY:
+            return
+        if confirm("remove it now?"):
+            rc, o, e = run(["sudo", "nft", "delete", "table", "inet", "aegis_vpnls"], timeout=10)
+            if rc == 0:
+                _machine_change(state, "VPN killswitch: removed table inet aegis_vpnls")
+                ld = _load_lockdown(state) or {}
+                ld["vpn_killswitch"] = False
+                _save_lockdown(state, ld)
+                print(f"  {C('ok')}removed.{RESET}")
+            else:
+                print(f"  {C('bad')}failed: {e.strip()}{RESET}")
+        ask(f"\n{C('dim')}enter…{RESET}")
+        return
+    if not have("nft"):
+        print(f"\n{C('bad')}nftables (nft) not installed.{RESET}"); ask("enter…"); return
+    tunneled = bool(dev) and re.match(r"(tun|wg|tailscale|ppp)", dev)
+    if not tunneled:
+        print(f"\n  {C('warn')}no active VPN tunnel is your default route right now")
+        print(f"  (egress is {dev or '?'}, gw {gw}). Connect your VPN first — a killswitch")
+        print(f"  needs something to switch TO.{RESET}")
+        ask(f"\n{C('dim')}enter…{RESET}"); return
+    if not _is_wireguard_iface(dev):
+        print(f"\n  {C('warn')}'{dev}' isn't a WireGuard interface AEGIS can read endpoints")
+        print("  from — honestly, a reliable DIY killswitch needs to know the exact")
+        print("  traffic that must bypass it to keep the tunnel alive (WireGuard: the")
+        print("  peer endpoint IP; Tailscale/OpenVPN: relay IPs that can rotate), and")
+        print("  guessing that wrong either leaks data or locks you off the network.")
+        print("  Most commercial VPN apps (Mullvad, NordVPN, …) ship their OWN tested")
+        print(f"  killswitch — use that instead of a DIY one for this VPN type.{RESET}")
+        ask(f"\n{C('dim')}enter…{RESET}"); return
+    eps = _wg_endpoints(dev)
+    ruleset = _build_vpn_killswitch_ruleset(dev, eps)
+    print(f"\n  tunnel: {C('hi')}{dev}{RESET}   peer endpoint(s): "
+          f"{C('cy')}{', '.join(eps) or '(none seen yet)'}{RESET}")
+    print(f"\n  ruleset to load:\n{C('dim')}" + "\n".join("    " + l for l in ruleset.splitlines()) + RESET)
+    print(f"\n  {C('bad')}{BOLD}WARNING:{RESET} {C('warn')}this blocks ALL new outbound traffic that")
+    print(f"  doesn't go via {dev}. If the tunnel drops, you lose internet — on purpose")
+    print("  (that's the point of a killswitch) — but a mistake here can do the same.")
+    print(f"  Keep local console access until you've confirmed it works.{RESET}")
+    if not eps:
+        print(f"\n  {C('bad')}no peer endpoint seen yet — wg hasn't handshaked. Connect the VPN")
+        print(f"  fully first, or this killswitch may block the tunnel's own reconnect.{RESET}")
+    if not _TTY:
+        print("non-interactive: not executed."); return
+    if not confirm("apply the VPN killswitch now (via sudo)?"):
+        print("cancelled."); ask("enter…"); return
+    tmp = os.path.join(state["settings"].get("workdir", WORKDIR_DEFAULT), "aegis_vpnls.nft")
+    try:
+        with open(tmp, "w") as f:
+            f.write(ruleset)
+    except OSError as e:
+        print(f"{C('bad')}could not write ruleset: {e}{RESET}"); ask("enter…"); return
+    rc, o, e = run(["sudo", "nft", "-f", tmp], timeout=15)
+    if rc == 0:
+        _machine_change(state, f"VPN killswitch: loaded table inet aegis_vpnls "
+                        f"(tunnel {dev}, {len(eps)} endpoint(s) allowed)")
+        _persist_recovery(state, vpn_killswitch=True)
+        print(f"{C('ok')}killswitch active.{RESET}")
+        print(f"{C('dim')}remove with: sudo nft delete table inet aegis_vpnls "
+              f"(or Restore [9], or this screen again){RESET}")
+    else:
+        print(f"{C('bad')}failed: {e.strip()}{RESET}")
+    ask(f"{C('dim')}enter…{RESET}")
 
 
 # ---------------------------------------------------------------------------
@@ -2620,7 +2814,7 @@ def do_go_dark(state):
         tmp = os.path.join(state["settings"].get("workdir", WORKDIR_DEFAULT), "aegis.nft")
         try:
             with open(tmp, "w") as f:
-                f.write(AEGIS_NFT_RULESET)
+                f.write(_build_aegis_fw_ruleset(state["settings"].get("fw_allowed_ports")))
             rc, o, e = run(["sudo", "nft", "-f", tmp], timeout=15)
             if rc == 0:
                 _machine_change(state, "firewall: default-deny up (go-dark)")
@@ -6706,8 +6900,12 @@ FUNC_HELP = {
           "bluetoothctl power/discoverable/pairable.", "nothing", "removes BT attack surface"),
     "6": ("Randomize MAC", "Replaces an interface's hardware MAC with a random one so you can't be tracked across networks.",
           "sudo ip link set … address (locally-administered MAC).", "root/sudo", "defeats MAC-based tracking"),
-    "7": ("Enable firewall", "Loads a default-deny inbound nftables ruleset (outbound/established stay open).",
+    "7": ("Enable firewall", "Loads a default-deny inbound nftables ruleset (outbound/established stay open). Has an [e]dit step to add your own allowed ports (tcp:PORT / udp:PORT) first.",
           "sudo nft -f (table inet aegis).", "root/sudo", "blocks unsolicited inbound"),
+    "vk": ("VPN leak killswitch", "Blocks all NEW outbound traffic that doesn't go via your VPN tunnel, so a dropped tunnel can't silently leak traffic over the raw interface. Built only for WireGuard tunnels — AEGIS can read the real peer endpoint it must let bypass the block to keep the tunnel alive; for Tailscale/OpenVPN/other types it honestly refuses rather than guess (a wrong guess either leaks data or locks you off the network) and points you at that VPN's own tested killswitch instead.",
+           "sudo wg show <iface> endpoints (real peer IP) + sudo nft -f (separate table inet aegis_vpnls, output chain only — never touches the inbound firewall table).",
+           "root/sudo + an active WireGuard tunnel as your default route",
+           "no more silent leak the moment your VPN drops"),
     "d": ("Encrypted DNS", "Turns on DNS-over-TLS so your ISP can't see the domains you visit — only if systemd-resolved manages DNS (else it refuses, safely).",
           "resolved DoT drop-in + restart.", "root/sudo + systemd-resolved", "hides your browsing destinations"),
     "n": ("Disable name-leak services", "Stops avahi/NetBIOS/SMB from broadcasting your hostname to the LAN.",
@@ -9749,6 +9947,7 @@ MENU = [
     ("5", "Lock down Bluetooth", "power off / non-discoverable", do_harden_bt, True),
     ("6", "Randomize MAC", "stop hardware-MAC tracking (sudo)", do_harden_mac, True),
     ("7", "Enable firewall", "default-deny inbound (sudo)", do_harden_firewall, True),
+    ("vk", "VPN leak killswitch", "block outbound off the tunnel if it drops (sudo)", do_vpn_killswitch, True),
     ("d", "Encrypted DNS", "stop ISP seeing domains (sudo)", do_harden_dns, True),
     ("n", "Disable name-leak svcs", "mDNS/NetBIOS/SMB off (sudo)", do_harden_nameleak, True),
     ("sect", "MAX DEFENSE"),
